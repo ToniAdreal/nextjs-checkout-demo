@@ -1,27 +1,135 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { findProduct } from "./products";
+import { PRODUCTS, findProduct } from "./products";
 import type { JsonStore } from "./store";
-import type { CartItem, Order, OrderLine } from "./types";
+import type { CartItem, Order, OrderLine, StoreData } from "./types";
 
 /**
- * Order lifecycle: PENDING --(PSP capture callback)--> PAID --(refund)--> REFUNDED.
+ * Order lifecycle:
+ *   PENDING --(PSP capture callback)--> PAID --(refund)--> REFUNDED
+ *   PENDING --(reservation TTL passes)--> EXPIRED
  * The mock PSP never moves real money; capture/refund references are local
  * identifiers standing in for a provider's transaction ids.
+ *
+ * Inventory: checkout atomically reserves stock inside the same synchronous
+ * `store.update` critical section that creates the order, so concurrent
+ * checkouts in this single-process demo can never oversell. Capture converts
+ * the hold into a real deduction, refund restocks, and a hold that outlives
+ * its TTL is released and the order expires. This mirrors a database
+ * `SELECT ... FOR UPDATE` + reservation row, without pretending to be one:
+ * the store is single-process (see lib/store.ts).
  */
 export const TRANSITIONS: Record<Order["status"], Order["status"][]> = {
-  PENDING: ["PAID"],
+  PENDING: ["PAID", "EXPIRED"],
   PAID: ["REFUNDED"],
   REFUNDED: [],
+  EXPIRED: [],
 };
+
+/** Default inventory hold lifetime: 10 minutes. */
+export const DEFAULT_RESERVATION_TTL_MS = 10 * 60 * 1000;
+
+export interface InventoryLevel {
+  productId: string;
+  /** Physical units not yet captured (sold). */
+  onHand: number;
+  /** Units held by ACTIVE, unexpired reservations. */
+  reserved: number;
+  /** onHand - reserved: what a new checkout may claim. */
+  available: number;
+}
+
+function reservedFor(data: StoreData, productId: string, now: Date): number {
+  let total = 0;
+  for (const order of data.orders) {
+    if (order.status !== "PENDING" || order.reservation?.status !== "ACTIVE") continue;
+    if (Date.parse(order.reservation.expiresAt) <= now.getTime()) continue;
+    for (const line of order.lines) {
+      if (line.productId === productId) total += line.quantity;
+    }
+  }
+  return total;
+}
+
+function levelFor(data: StoreData, productId: string, now: Date): InventoryLevel {
+  const onHand = data.inventory[productId] ?? 0;
+  const reserved = reservedFor(data, productId, now);
+  return { productId, onHand, reserved, available: onHand - reserved };
+}
+
+/** Live inventory snapshot for every catalog product. */
+export function inventorySnapshot(store: JsonStore, now = new Date()): InventoryLevel[] {
+  const data = store.read();
+  return PRODUCTS.map((p) => levelFor(data, p.id, now));
+}
+
+/**
+ * Set the on-hand level for one product (demo restocking / test setup).
+ * Refuses levels below the currently reserved quantity: physical stock
+ * already promised to pending orders cannot be silently un-promised.
+ */
+export function setInventoryLevel(
+  store: JsonStore,
+  productId: string,
+  onHand: number,
+  now = new Date(),
+): { ok: true; level: InventoryLevel } | { ok: false; error: "UNKNOWN_PRODUCT" | "INVALID_LEVEL" | "BELOW_RESERVED" } {
+  if (!findProduct(productId)) return { ok: false, error: "UNKNOWN_PRODUCT" };
+  if (!Number.isInteger(onHand) || onHand < 0) return { ok: false, error: "INVALID_LEVEL" };
+  return store.update((data) => {
+    if (onHand < reservedFor(data, productId, now)) return { ok: false, error: "BELOW_RESERVED" } as const;
+    data.inventory[productId] = onHand;
+    return { ok: true, level: levelFor(data, productId, now) } as const;
+  });
+}
+
+function sweepExpired(data: StoreData, now: Date): string[] {
+  const expired: string[] = [];
+  for (const order of data.orders) {
+    if (order.status !== "PENDING" || order.reservation?.status !== "ACTIVE") continue;
+    if (Date.parse(order.reservation.expiresAt) <= now.getTime()) {
+      order.reservation = { ...order.reservation, status: "EXPIRED" };
+      order.status = "EXPIRED";
+      order.updatedAt = now.toISOString();
+      expired.push(order.id);
+    }
+  }
+  return expired;
+}
+
+/**
+ * Release every hold whose TTL has passed (expiry instant inclusive) and
+ * expire its order. Returns the ids of orders expired by this sweep.
+ * Idempotent; called lazily by checkout/capture/order listing so an expired
+ * hold never blocks stock or captures late.
+ */
+export function expireReservations(store: JsonStore, now = new Date()): string[] {
+  return store.update((data) => sweepExpired(data, now));
+}
+
+export interface StockShortage {
+  productId: string;
+  requested: number;
+  available: number;
+}
 
 export type CheckoutResult =
   | { ok: true; order: Order; created: boolean }
-  | { ok: false; error: "EMPTY_CART" | "UNKNOWN_PRODUCT" | "INVALID_QUANTITY" | "MISSING_IDEMPOTENCY_KEY" };
+  | { ok: false; error: "EMPTY_CART" | "UNKNOWN_PRODUCT" | "INVALID_QUANTITY" | "MISSING_IDEMPOTENCY_KEY" }
+  | { ok: false; error: "INSUFFICIENT_STOCK"; shortages: StockShortage[] };
+
+export interface CheckoutOptions {
+  /** Inventory hold lifetime in ms (default 10 minutes). Must be positive and finite. */
+  reservationTtlMs?: number;
+}
 
 /**
- * Create a PENDING order from cart items. Prices are always taken from the
- * server-side catalog — client-supplied prices are never trusted. Replaying
- * the same idempotency key returns the existing order instead of duplicating.
+ * Create a PENDING order from cart items and atomically reserve its stock.
+ * Prices are always taken from the server-side catalog. Replaying the same
+ * idempotency key returns the existing order instead of duplicating (and
+ * never double-reserves). The availability check and the reservation happen
+ * inside one synchronous `store.update`, so no other checkout can interleave
+ * between them: N concurrent checkouts racing for the last unit produce
+ * exactly one order.
  */
 export function createCheckout(
   store: JsonStore,
@@ -29,39 +137,56 @@ export function createCheckout(
   items: CartItem[],
   idempotencyKey: string,
   now = new Date(),
+  options: CheckoutOptions = {},
 ): CheckoutResult {
+  const ttlMs = options.reservationTtlMs ?? DEFAULT_RESERVATION_TTL_MS;
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+    throw new RangeError(`reservationTtlMs must be a positive finite number, got ${ttlMs}`);
+  }
   if (!idempotencyKey) return { ok: false, error: "MISSING_IDEMPOTENCY_KEY" };
   if (!items.length) return { ok: false, error: "EMPTY_CART" };
 
-  const existing = store.read().orders.find((o) => o.userId === userId && o.idempotencyKey === idempotencyKey);
-  if (existing) return { ok: true, order: existing, created: false };
-
-  const lines: OrderLine[] = [];
+  const merged = new Map<string, number>();
   for (const item of items) {
     if (!Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 99) {
       return { ok: false, error: "INVALID_QUANTITY" };
     }
-    const product = findProduct(item.productId);
-    if (!product) return { ok: false, error: "UNKNOWN_PRODUCT" };
-    lines.push({ productId: product.id, name: product.name, unitPriceCents: product.priceCents, quantity: item.quantity });
+    if (!findProduct(item.productId)) return { ok: false, error: "UNKNOWN_PRODUCT" };
+    merged.set(item.productId, (merged.get(item.productId) ?? 0) + item.quantity);
   }
 
-  const order: Order = {
-    id: `ord_${randomBytes(8).toString("hex")}`,
-    userId,
-    lines,
-    totalCents: lines.reduce((sum, l) => sum + l.unitPriceCents * l.quantity, 0),
-    status: "PENDING",
-    idempotencyKey,
-    captureRef: null,
-    refundRef: null,
-    createdAt: now.toISOString(),
-    updatedAt: now.toISOString(),
-  };
-  store.update((data) => {
+  return store.update((data) => {
+    sweepExpired(data, now);
+    const existing = data.orders.find((o) => o.userId === userId && o.idempotencyKey === idempotencyKey);
+    if (existing) return { ok: true, order: existing, created: false } as const;
+
+    const shortages: StockShortage[] = [];
+    for (const [productId, quantity] of merged) {
+      const { available } = levelFor(data, productId, now);
+      if (quantity > available) shortages.push({ productId, requested: quantity, available });
+    }
+    if (shortages.length) return { ok: false, error: "INSUFFICIENT_STOCK", shortages } as const;
+
+    const lines: OrderLine[] = [...merged.entries()].map(([productId, quantity]) => {
+      const product = findProduct(productId)!;
+      return { productId: product.id, name: product.name, unitPriceCents: product.priceCents, quantity };
+    });
+    const order: Order = {
+      id: `ord_${randomBytes(8).toString("hex")}`,
+      userId,
+      lines,
+      totalCents: lines.reduce((sum, l) => sum + l.unitPriceCents * l.quantity, 0),
+      status: "PENDING",
+      idempotencyKey,
+      captureRef: null,
+      refundRef: null,
+      reservation: { status: "ACTIVE", expiresAt: new Date(now.getTime() + ttlMs).toISOString() },
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
     data.orders.push(order);
+    return { ok: true, order, created: true } as const;
   });
-  return { ok: true, order, created: true };
 }
 
 export interface PspCallback {
@@ -87,8 +212,11 @@ export type CallbackResult =
   | { ok: false; error: "BAD_SIGNATURE" | "UNKNOWN_ORDER" | "INVALID_TRANSITION" | "MALFORMED" };
 
 /**
- * Apply a signed PSP capture callback: PENDING → PAID. A duplicate callback
- * for an already-PAID order is acknowledged without re-applying (PSPs retry).
+ * Apply a signed PSP capture callback: PENDING → PAID, converting the
+ * inventory hold into a real stock deduction in the same critical section.
+ * A duplicate callback for an already-PAID order is acknowledged without
+ * re-applying (PSPs retry). A capture arriving after the hold expired finds
+ * the order EXPIRED and is rejected — the stock may already be re-sold.
  */
 export function applyPspCallback(
   store: JsonStore,
@@ -111,10 +239,17 @@ export function applyPspCallback(
     const order = data.orders.find((o) => o.id === payload.orderId);
     if (!order) return { ok: false, error: "UNKNOWN_ORDER" } as const;
     if (order.status === "PAID") return { ok: true, order, applied: false } as const;
+    sweepExpired(data, now);
     if (!TRANSITIONS[order.status].includes("PAID")) return { ok: false, error: "INVALID_TRANSITION" } as const;
     order.status = "PAID";
     order.captureRef = payload.captureRef;
     order.updatedAt = now.toISOString();
+    if (order.reservation?.status === "ACTIVE") {
+      order.reservation = { ...order.reservation, status: "CONSUMED" };
+      for (const line of order.lines) {
+        data.inventory[line.productId] = (data.inventory[line.productId] ?? 0) - line.quantity;
+      }
+    }
     return { ok: true, order, applied: true } as const;
   });
 }
@@ -123,7 +258,7 @@ export type RefundResult =
   | { ok: true; order: Order }
   | { ok: false; error: "UNKNOWN_ORDER" | "NOT_OWNED" | "INVALID_TRANSITION" };
 
-/** PAID → REFUNDED with a fresh mock-PSP refund reference. */
+/** PAID → REFUNDED with a fresh mock-PSP refund reference; stock is restocked once. */
 export function refundOrder(store: JsonStore, userId: string, orderId: string, now = new Date()): RefundResult {
   return store.update((data) => {
     const order = data.orders.find((o) => o.id === orderId);
@@ -133,11 +268,17 @@ export function refundOrder(store: JsonStore, userId: string, orderId: string, n
     order.status = "REFUNDED";
     order.refundRef = `re_${randomBytes(8).toString("hex")}`;
     order.updatedAt = now.toISOString();
+    if (order.reservation?.status === "CONSUMED") {
+      for (const line of order.lines) {
+        data.inventory[line.productId] = (data.inventory[line.productId] ?? 0) + line.quantity;
+      }
+    }
     return { ok: true, order } as const;
   });
 }
 
-export function ordersForUser(store: JsonStore, userId: string): Order[] {
+export function ordersForUser(store: JsonStore, userId: string, now = new Date()): Order[] {
+  expireReservations(store, now);
   return store
     .read()
     .orders.filter((o) => o.userId === userId)

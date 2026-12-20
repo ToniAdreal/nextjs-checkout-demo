@@ -19,6 +19,8 @@ export interface Product {
   description: string;
   /** Integer minor units (cents) to avoid float drift in money math. */
   priceCents: number;
+  /** Seed on-hand inventory for a fresh store; live levels live in StoreData. */
+  stock: number;
 }
 
 export interface CartItem {
@@ -26,7 +28,20 @@ export interface CartItem {
   quantity: number;
 }
 
-export type OrderStatus = "PENDING" | "PAID" | "REFUNDED";
+export type OrderStatus = "PENDING" | "PAID" | "REFUNDED" | "EXPIRED";
+
+export type ReservationStatus = "ACTIVE" | "CONSUMED" | "EXPIRED";
+
+/**
+ * Inventory hold placed atomically at checkout. ACTIVE holds subtract from
+ * availability until `expiresAt`; capture converts the hold to a real stock
+ * deduction (CONSUMED), expiry releases it and expires the order.
+ */
+export interface Reservation {
+  status: ReservationStatus;
+  /** ISO timestamp; at or after this instant the hold no longer counts. */
+  expiresAt: string;
+}
 
 export interface OrderLine {
   productId: string;
@@ -47,6 +62,8 @@ export interface Order {
   captureRef: string | null;
   /** Mock PSP refund reference, set when the order becomes REFUNDED. */
   refundRef: string | null;
+  /** Inventory hold for this order; null only for orders predating reservations. */
+  reservation: Reservation | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -55,4 +72,6 @@ export interface StoreData {
   users: User[];
   sessions: Session[];
   orders: Order[];
+  /** Live on-hand units per product id (physical stock not yet captured). */
+  inventory: Record<string, number>;
 }

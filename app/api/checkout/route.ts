@@ -9,6 +9,11 @@ export async function POST(req: Request): Promise<Response> {
   const body = (await req.json().catch(() => null)) as { items?: CartItem[]; idempotencyKey?: string } | null;
   if (!body || !Array.isArray(body.items)) return jsonError("MISSING_FIELDS", 400);
   const result = createCheckout(getStore(), user.id, body.items, body.idempotencyKey ?? "");
-  if (!result.ok) return jsonError(result.error, 400);
+  if (!result.ok) {
+    if (result.error === "INSUFFICIENT_STOCK") {
+      return Response.json({ ok: false, error: result.error, shortages: result.shortages }, { status: 409 });
+    }
+    return jsonError(result.error, 400);
+  }
   return Response.json({ ok: true, order: result.order, created: result.created }, { status: result.created ? 201 : 200 });
 }

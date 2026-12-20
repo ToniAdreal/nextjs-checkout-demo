@@ -12,6 +12,7 @@ export default function Storefront() {
   const [email, setEmail] = useState<string | null>(null);
   const [message, setMessage] = useState<string>("");
   const [lastOrder, setLastOrder] = useState<Order | null>(null);
+  const [availability, setAvailability] = useState<Record<string, number>>({});
 
   useEffect(() => {
     try {
@@ -20,6 +21,17 @@ export default function Storefront() {
     } catch {
       /* corrupted cart storage is ignored */
     }
+    fetch("/api/products")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!data?.products) return;
+        const next: Record<string, number> = {};
+        for (const p of data.products) {
+          if (p.availability) next[p.id] = p.availability.available;
+        }
+        setAvailability(next);
+      })
+      .catch(() => undefined);
     fetch("/api/auth/me")
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => setEmail(data?.user?.email ?? null))
@@ -45,7 +57,13 @@ export default function Storefront() {
     });
     const data = await res.json().catch(() => null);
     if (!res.ok) {
-      setMessage(res.status === 401 ? "Please log in before checking out." : `Checkout failed: ${data?.error ?? res.status}`);
+      setMessage(
+        res.status === 401
+          ? "Please log in before checking out."
+          : res.status === 409
+            ? "Not enough stock left for one of those items — availability changed while you shopped."
+            : `Checkout failed: ${data?.error ?? res.status}`,
+      );
       return;
     }
     setLastOrder(data.order as Order);
@@ -93,7 +111,12 @@ export default function Storefront() {
             <h2>{product.name}</h2>
             <p>{product.description}</p>
             <p className="price">{formatCents(product.priceCents)}</p>
-            <button type="button" onClick={() => setCart((c) => addToCart(c, product.id))}>
+            <p>{availability[product.id] === undefined ? `${product.stock} in stock` : availability[product.id] > 0 ? `${availability[product.id]} available` : "Sold out"}</p>
+            <button
+              type="button"
+              disabled={availability[product.id] === 0}
+              onClick={() => setCart((c) => addToCart(c, product.id))}
+            >
               Add to cart
             </button>
           </article>

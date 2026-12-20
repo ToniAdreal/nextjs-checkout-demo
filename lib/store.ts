@@ -1,6 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { PRODUCTS } from "./products";
 import type { StoreData } from "./types";
+
+function seedInventory(): Record<string, number> {
+  return Object.fromEntries(PRODUCTS.map((p) => [p.id, p.stock]));
+}
 
 /**
  * JSON-file store for the demo. Writes go to a temp file then rename over the
@@ -23,10 +28,12 @@ export class JsonStore {
       return {
         users: parsed.users ?? [],
         sessions: parsed.sessions ?? [],
-        orders: parsed.orders ?? [],
+        // Orders written before reservations existed load with no hold.
+        orders: (parsed.orders ?? []).map((o) => ({ ...o, reservation: o.reservation ?? null })),
+        inventory: { ...seedInventory(), ...(parsed.inventory ?? {}) },
       };
     }
-    return { users: [], sessions: [], orders: [] };
+    return { users: [], sessions: [], orders: [], inventory: seedInventory() };
   }
 
   /** Read-only view; mutate via `update` so changes persist. */

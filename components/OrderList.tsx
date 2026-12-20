@@ -36,6 +36,17 @@ export default function OrderList({ initialOrders }: { initialOrders: Order[] })
                 </li>
               ))}
             </ul>
+            {order.reservation ? (
+              <p>
+                Inventory hold: {order.reservation.status}
+                {order.reservation.status === "ACTIVE"
+                  ? ` — reserved until ${new Date(order.reservation.expiresAt).toLocaleTimeString()} (${Math.max(
+                      0,
+                      Math.ceil((Date.parse(order.reservation.expiresAt) - Date.now()) / 60000),
+                    )} min left)`
+                  : ""}
+              </p>
+            ) : null}
             {order.captureRef ? <p>Capture: {order.captureRef}</p> : null}
             {order.refundRef ? <p>Refund: {order.refundRef}</p> : null}
             {order.status === "PAID" ? (
