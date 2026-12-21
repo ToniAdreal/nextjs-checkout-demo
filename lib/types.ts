@@ -28,7 +28,38 @@ export interface CartItem {
   quantity: number;
 }
 
-export type OrderStatus = "PENDING" | "PAID" | "REFUNDED" | "EXPIRED";
+export type OrderStatus = "PENDING" | "PAID" | "PARTIALLY_REFUNDED" | "REFUNDED" | "EXPIRED";
+
+/** Why a refund was issued; recorded on every ledger entry. */
+export type RefundReason = "RETURN" | "DAMAGED" | "DUPLICATE_CHARGE" | "PRICE_ADJUSTMENT" | "OTHER";
+
+/** One order line's share of a refund: returned quantity and its money value. */
+export interface RefundLine {
+  productId: string;
+  /** Units returned by this refund (restocked); 0 for amount-only refunds. */
+  quantity: number;
+  /** Integer cents attributed to this line; lines of an entry sum to its amount. */
+  amountCents: number;
+}
+
+/**
+ * One entry in an order's refund ledger. The ledger is the source of truth:
+ * refunded totals, per-line returned quantities, and the order's refund
+ * status (PAID → PARTIALLY_REFUNDED → REFUNDED) are all derived from it.
+ */
+export interface RefundEntry {
+  id: string;
+  /** Lines this refund returned; empty for amount-only refunds (no goods returned). */
+  lines: RefundLine[];
+  /** Total refunded by this entry, integer cents. */
+  amountCents: number;
+  reason: RefundReason;
+  /** Mock PSP refund reference for this entry. */
+  refundRef: string;
+  /** Client-supplied key: replaying it returns this entry instead of double-refunding. */
+  idempotencyKey: string;
+  createdAt: string;
+}
 
 export type ReservationStatus = "ACTIVE" | "CONSUMED" | "EXPIRED";
 
@@ -60,8 +91,10 @@ export interface Order {
   idempotencyKey: string;
   /** Mock PSP capture reference, set when the order becomes PAID. */
   captureRef: string | null;
-  /** Mock PSP refund reference, set when the order becomes REFUNDED. */
+  /** Mock PSP refund reference of the most recent refund, or null before any refund. */
   refundRef: string | null;
+  /** Refund ledger entries in issue order; totals and refund status derive from it. */
+  refunds: RefundEntry[];
   /** Inventory hold for this order; null only for orders predating reservations. */
   reservation: Reservation | null;
   createdAt: string;

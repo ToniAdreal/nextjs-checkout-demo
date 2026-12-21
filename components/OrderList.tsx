@@ -4,13 +4,31 @@ import { useState } from "react";
 import { formatCents } from "@/lib/products";
 import type { Order } from "@/lib/types";
 
+function refundedCents(order: Order): number {
+  return order.refunds.reduce((sum, r) => sum + r.amountCents, 0);
+}
+
+function refundedQuantity(order: Order, productId: string): number {
+  let total = 0;
+  for (const entry of order.refunds) {
+    for (const line of entry.lines) {
+      if (line.productId === productId) total += line.quantity;
+    }
+  }
+  return total;
+}
+
 export default function OrderList({ initialOrders }: { initialOrders: Order[] }) {
   const [orders, setOrders] = useState(initialOrders);
   const [error, setError] = useState("");
 
-  async function refund(orderId: string) {
+  async function postRefund(orderId: string, body?: unknown) {
     setError("");
-    const res = await fetch(`/api/orders/${orderId}/refund`, { method: "POST" });
+    const res = await fetch(`/api/orders/${orderId}/refund`, {
+      method: "POST",
+      headers: body ? { "content-type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
     const data = await res.json().catch(() => null);
     if (!res.ok) {
       setError(data?.error ?? `Refund failed (${res.status})`);
@@ -19,43 +37,86 @@ export default function OrderList({ initialOrders }: { initialOrders: Order[] })
     setOrders((list) => list.map((o) => (o.id === orderId ? (data.order as Order) : o)));
   }
 
+  function refundOne(order: Order, productId: string) {
+    return postRefund(order.id, {
+      lines: [{ productId, quantity: 1 }],
+      reason: "RETURN",
+      idempotencyKey: crypto.randomUUID(),
+    });
+  }
+
   if (!orders.length) return <p>No orders yet.</p>;
   return (
     <>
       {error ? <p role="alert">{error}</p> : null}
       <ul className="orders">
-        {orders.map((order) => (
-          <li key={order.id} className="card">
-            <p>
-              <strong>{order.id}</strong> — {order.status} — {formatCents(order.totalCents)}
-            </p>
-            <ul>
-              {order.lines.map((line) => (
-                <li key={line.productId}>
-                  {line.name} × {line.quantity}
-                </li>
-              ))}
-            </ul>
-            {order.reservation ? (
+        {orders.map((order) => {
+          const refunded = refundedCents(order);
+          const refundable = order.totalCents - refunded;
+          const canRefund = order.status === "PAID" || order.status === "PARTIALLY_REFUNDED";
+          return (
+            <li key={order.id} className="card">
               <p>
-                Inventory hold: {order.reservation.status}
-                {order.reservation.status === "ACTIVE"
-                  ? ` — reserved until ${new Date(order.reservation.expiresAt).toLocaleTimeString()} (${Math.max(
-                      0,
-                      Math.ceil((Date.parse(order.reservation.expiresAt) - Date.now()) / 60000),
-                    )} min left)`
-                  : ""}
+                <strong>{order.id}</strong> — {order.status} — {formatCents(order.totalCents)}
               </p>
-            ) : null}
-            {order.captureRef ? <p>Capture: {order.captureRef}</p> : null}
-            {order.refundRef ? <p>Refund: {order.refundRef}</p> : null}
-            {order.status === "PAID" ? (
-              <button type="button" onClick={() => refund(order.id)}>
-                Refund
-              </button>
-            ) : null}
-          </li>
-        ))}
+              <ul>
+                {order.lines.map((line) => {
+                  const returned = refundedQuantity(order, line.productId);
+                  return (
+                    <li key={line.productId}>
+                      {line.name} × {line.quantity}
+                      {returned > 0 ? ` (${returned} returned)` : ""}
+                      {canRefund && returned < line.quantity ? (
+                        <>
+                          {" "}
+                          <button type="button" onClick={() => refundOne(order, line.productId)}>
+                            Refund 1 × {line.name}
+                          </button>
+                        </>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+              {order.reservation ? (
+                <p>
+                  Inventory hold: {order.reservation.status}
+                  {order.reservation.status === "ACTIVE"
+                    ? ` — reserved until ${new Date(order.reservation.expiresAt).toLocaleTimeString()} (${Math.max(
+                        0,
+                        Math.ceil((Date.parse(order.reservation.expiresAt) - Date.now()) / 60000),
+                      )} min left)`
+                    : ""}
+                </p>
+              ) : null}
+              {order.captureRef ? <p>Capture: {order.captureRef}</p> : null}
+              {order.refunds.length ? (
+                <>
+                  <p>
+                    Refunded {formatCents(refunded)} of {formatCents(order.totalCents)}
+                    {refundable > 0 ? ` — ${formatCents(refundable)} still refundable` : ""}
+                  </p>
+                  <ul>
+                    {order.refunds.map((entry) => (
+                      <li key={entry.id}>
+                        {entry.refundRef} — {formatCents(entry.amountCents)} — {entry.reason} —{" "}
+                        {new Date(entry.createdAt).toLocaleString()}
+                        {entry.lines.length
+                          ? ` (${entry.lines.map((l) => `${l.quantity} × ${l.productId}`).join(", ")})`
+                          : " (no goods returned)"}
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              ) : null}
+              {canRefund ? (
+                <button type="button" onClick={() => postRefund(order.id)}>
+                  Refund all remaining
+                </button>
+              ) : null}
+            </li>
+          );
+        })}
       </ul>
     </>
   );

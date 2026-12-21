@@ -1,14 +1,22 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { PRODUCTS, findProduct } from "./products";
 import type { JsonStore } from "./store";
-import type { CartItem, Order, OrderLine, StoreData } from "./types";
+import type { CartItem, Order, OrderLine, RefundEntry, RefundLine, RefundReason, StoreData } from "./types";
 
 /**
  * Order lifecycle:
- *   PENDING --(PSP capture callback)--> PAID --(refund)--> REFUNDED
+ *   PENDING --(PSP capture callback)--> PAID --(partial refund)--> PARTIALLY_REFUNDED
+ *   PARTIALLY_REFUNDED --(refund reaches the captured total)--> REFUNDED
  *   PENDING --(reservation TTL passes)--> EXPIRED
  * The mock PSP never moves real money; capture/refund references are local
  * identifiers standing in for a provider's transaction ids.
+ *
+ * Refunds are ledger entries, not a single status flip: each partial refund
+ * appends a `RefundEntry` (lines returned, integer-cent amount, reason,
+ * mock-PSP reference, idempotency key), and refunded totals, per-line
+ * returned quantities, and the PARTIALLY_REFUNDED/REFUNDED status are all
+ * derived from the ledger. Cumulative refunds can never exceed the captured
+ * total, and a line can never return more units than were bought.
  *
  * Inventory: checkout atomically reserves stock inside the same synchronous
  * `store.update` critical section that creates the order, so concurrent
@@ -20,7 +28,8 @@ import type { CartItem, Order, OrderLine, StoreData } from "./types";
  */
 export const TRANSITIONS: Record<Order["status"], Order["status"][]> = {
   PENDING: ["PAID", "EXPIRED"],
-  PAID: ["REFUNDED"],
+  PAID: ["PARTIALLY_REFUNDED", "REFUNDED"],
+  PARTIALLY_REFUNDED: ["PARTIALLY_REFUNDED", "REFUNDED"],
   REFUNDED: [],
   EXPIRED: [],
 };
@@ -180,6 +189,7 @@ export function createCheckout(
       idempotencyKey,
       captureRef: null,
       refundRef: null,
+      refunds: [],
       reservation: { status: "ACTIVE", expiresAt: new Date(now.getTime() + ttlMs).toISOString() },
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
@@ -238,7 +248,11 @@ export function applyPspCallback(
   return store.update((data) => {
     const order = data.orders.find((o) => o.id === payload.orderId);
     if (!order) return { ok: false, error: "UNKNOWN_ORDER" } as const;
-    if (order.status === "PAID") return { ok: true, order, applied: false } as const;
+    // A capture retry after capture already landed (even if refunds have
+    // since started) is acknowledged without re-applying.
+    if (order.status === "PAID" || order.status === "PARTIALLY_REFUNDED") {
+      return { ok: true, order, applied: false } as const;
+    }
     sweepExpired(data, now);
     if (!TRANSITIONS[order.status].includes("PAID")) return { ok: false, error: "INVALID_TRANSITION" } as const;
     order.status = "PAID";
@@ -254,26 +268,256 @@ export function applyPspCallback(
   });
 }
 
-export type RefundResult =
-  | { ok: true; order: Order }
-  | { ok: false; error: "UNKNOWN_ORDER" | "NOT_OWNED" | "INVALID_TRANSITION" };
+export const REFUND_REASONS: readonly RefundReason[] = [
+  "RETURN",
+  "DAMAGED",
+  "DUPLICATE_CHARGE",
+  "PRICE_ADJUSTMENT",
+  "OTHER",
+];
 
-/** PAID → REFUNDED with a fresh mock-PSP refund reference; stock is restocked once. */
-export function refundOrder(store: JsonStore, userId: string, orderId: string, now = new Date()): RefundResult {
+/** Total refunded so far, derived from the ledger (integer cents). */
+export function refundedCents(order: Order): number {
+  return order.refunds.reduce((sum, r) => sum + r.amountCents, 0);
+}
+
+/** Captured money still refundable: total minus the ledger sum. */
+export function refundableCents(order: Order): number {
+  return order.totalCents - refundedCents(order);
+}
+
+/** Units of one product already returned across all ledger entries. */
+export function refundedQuantity(order: Order, productId: string): number {
+  let total = 0;
+  for (const entry of order.refunds) {
+    for (const line of entry.lines) {
+      if (line.productId === productId) total += line.quantity;
+    }
+  }
+  return total;
+}
+
+export interface RefundRequestLine {
+  productId: string;
+  quantity: number;
+}
+
+/**
+ * A refund request is either line-based (return these units; the amount is
+ * priced from the order's own lines) or amount-based (refund these cents
+ * with no goods returned, e.g. a price adjustment). Exactly one form.
+ */
+export type RefundInput =
+  | { kind: "lines"; lines: readonly RefundRequestLine[]; reason: RefundReason; idempotencyKey: string }
+  | { kind: "amount"; amountCents: number; reason: RefundReason; idempotencyKey: string };
+
+export type RefundResult =
+  | { ok: true; order: Order; refund: RefundEntry; replayed: boolean }
+  | { ok: false; error: "UNKNOWN_ORDER" | "NOT_OWNED" | "INVALID_TRANSITION" }
+  | { ok: false; error: "MISSING_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "INVALID_REASON" }
+  | { ok: false; error: "EMPTY_REFUND" | "INVALID_AMOUNT" | "UNKNOWN_LINE" | "INVALID_QUANTITY" }
+  | {
+      ok: false;
+      error: "EXCEEDS_LINE_QUANTITY";
+      productId: string;
+      requested: number;
+      refundableQuantity: number;
+    }
+  | { ok: false; error: "EXCEEDS_REFUNDABLE"; requestedCents: number; refundableCents: number };
+
+/** Canonical fingerprint of a refund request, for idempotent-replay matching. */
+function refundFingerprint(input: RefundInput): string {
+  if (input.kind === "amount") return `amount:${input.amountCents}:${input.reason}`;
+  const merged = new Map<string, number>();
+  for (const line of input.lines ?? []) {
+    merged.set(line.productId, (merged.get(line.productId) ?? 0) + line.quantity);
+  }
+  const lines = [...merged.entries()].sort(([a], [b]) => a.localeCompare(b));
+  return `lines:${lines.map(([id, qty]) => `${id}x${qty}`).join(",")}:${input.reason}`;
+}
+
+function entryFingerprint(entry: RefundEntry): string {
+  if (!entry.lines.length) return `amount:${entry.amountCents}:${entry.reason}`;
+  const lines = entry.lines
+    .map((l) => [l.productId, l.quantity] as const)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `lines:${lines.map(([id, qty]) => `${id}x${qty}`).join(",")}:${entry.reason}`;
+}
+
+/**
+ * Append one validated refund to the ledger: restock returned units, point
+ * `refundRef` at the new entry, and derive the order status from the ledger
+ * sum (full total → REFUNDED, otherwise PARTIALLY_REFUNDED). Callers must
+ * have enforced the caps; this helper only records.
+ */
+function appendRefund(
+  data: StoreData,
+  order: Order,
+  lines: RefundLine[],
+  amountCents: number,
+  reason: RefundReason,
+  idempotencyKey: string,
+  now: Date,
+): RefundEntry {
+  const entry: RefundEntry = {
+    id: `rfd_${randomBytes(8).toString("hex")}`,
+    lines,
+    amountCents,
+    reason,
+    refundRef: `re_${randomBytes(8).toString("hex")}`,
+    idempotencyKey,
+    createdAt: now.toISOString(),
+  };
+  order.refunds.push(entry);
+  order.refundRef = entry.refundRef;
+  order.updatedAt = now.toISOString();
+  order.status = refundedCents(order) >= order.totalCents ? "REFUNDED" : "PARTIALLY_REFUNDED";
+  if (order.reservation?.status === "CONSUMED") {
+    for (const line of lines) {
+      if (line.quantity > 0) {
+        data.inventory[line.productId] = (data.inventory[line.productId] ?? 0) + line.quantity;
+      }
+    }
+  }
+  return entry;
+}
+
+/**
+ * Issue a partial (or completing) refund against a PAID / PARTIALLY_REFUNDED
+ * order. Caps are cumulative and derived from the ledger: total refunds
+ * never exceed the captured total, and a line never returns more units than
+ * were bought. Replaying the same idempotency key with the same request
+ * returns the original entry without double-refunding (or double-restocking);
+ * reusing the key for a different request is rejected. Line refunds restock
+ * the returned units; amount-only refunds return no goods and restock
+ * nothing. All money stays in integer cents.
+ */
+export function createRefund(
+  store: JsonStore,
+  userId: string,
+  orderId: string,
+  input: RefundInput,
+  now = new Date(),
+): RefundResult {
   return store.update((data) => {
     const order = data.orders.find((o) => o.id === orderId);
     if (!order) return { ok: false, error: "UNKNOWN_ORDER" } as const;
     if (order.userId !== userId) return { ok: false, error: "NOT_OWNED" } as const;
-    if (!TRANSITIONS[order.status].includes("REFUNDED")) return { ok: false, error: "INVALID_TRANSITION" } as const;
-    order.status = "REFUNDED";
-    order.refundRef = `re_${randomBytes(8).toString("hex")}`;
-    order.updatedAt = now.toISOString();
-    if (order.reservation?.status === "CONSUMED") {
-      for (const line of order.lines) {
-        data.inventory[line.productId] = (data.inventory[line.productId] ?? 0) + line.quantity;
+    if (!input.idempotencyKey) return { ok: false, error: "MISSING_IDEMPOTENCY_KEY" } as const;
+
+    // Idempotent replay is checked before the transition guard so a retry of
+    // the refund that completed the order still replays instead of erroring.
+    const prior = order.refunds.find((r) => r.idempotencyKey === input.idempotencyKey);
+    if (prior) {
+      if (entryFingerprint(prior) === refundFingerprint(input)) {
+        return { ok: true, order, refund: prior, replayed: true } as const;
+      }
+      return { ok: false, error: "IDEMPOTENCY_KEY_REUSED" } as const;
+    }
+
+    if (order.status !== "PAID" && order.status !== "PARTIALLY_REFUNDED") {
+      return { ok: false, error: "INVALID_TRANSITION" } as const;
+    }
+    if (!REFUND_REASONS.includes(input.reason)) return { ok: false, error: "INVALID_REASON" } as const;
+
+    const remaining = refundableCents(order);
+    let lines: RefundLine[] = [];
+    let amountCents: number;
+
+    if (input.kind === "amount") {
+      if (!Number.isInteger(input.amountCents) || input.amountCents <= 0) {
+        return { ok: false, error: "INVALID_AMOUNT" } as const;
+      }
+      amountCents = input.amountCents;
+    } else {
+      if (!input.lines?.length) return { ok: false, error: "EMPTY_REFUND" } as const;
+      const merged = new Map<string, number>();
+      for (const line of input.lines) {
+        if (!Number.isInteger(line.quantity) || line.quantity < 1) {
+          return { ok: false, error: "INVALID_QUANTITY" } as const;
+        }
+        if (!order.lines.some((l) => l.productId === line.productId)) {
+          return { ok: false, error: "UNKNOWN_LINE" } as const;
+        }
+        merged.set(line.productId, (merged.get(line.productId) ?? 0) + line.quantity);
+      }
+      amountCents = 0;
+      for (const [productId, quantity] of merged) {
+        const orderLine = order.lines.find((l) => l.productId === productId)!;
+        const refundableQuantity = orderLine.quantity - refundedQuantity(order, productId);
+        if (quantity > refundableQuantity) {
+          return {
+            ok: false,
+            error: "EXCEEDS_LINE_QUANTITY",
+            productId,
+            requested: quantity,
+            refundableQuantity,
+          } as const;
+        }
+        const lineAmount = orderLine.unitPriceCents * quantity;
+        lines.push({ productId, quantity, amountCents: lineAmount });
+        amountCents += lineAmount;
       }
     }
-    return { ok: true, order } as const;
+
+    if (amountCents > remaining) {
+      return {
+        ok: false,
+        error: "EXCEEDS_REFUNDABLE",
+        requestedCents: amountCents,
+        refundableCents: remaining,
+      } as const;
+    }
+
+    const refund = appendRefund(data, order, lines, amountCents, input.reason, input.idempotencyKey, now);
+    return { ok: true, order, refund, replayed: false } as const;
+  });
+}
+
+/**
+ * Refund everything still refundable in one entry: the remaining cents, with
+ * all not-yet-returned units restocked. When earlier amount-only refunds
+ * already consumed part of the money, the remaining cents are allocated
+ * across the remaining lines in order so the entry's lines still sum to its
+ * amount. Kept as the one-click full-refund path; partial refunds go
+ * through `createRefund`.
+ */
+export function refundOrder(
+  store: JsonStore,
+  userId: string,
+  orderId: string,
+  now = new Date(),
+  reason: RefundReason = "RETURN",
+): RefundResult {
+  return store.update((data) => {
+    const order = data.orders.find((o) => o.id === orderId);
+    if (!order) return { ok: false, error: "UNKNOWN_ORDER" } as const;
+    if (order.userId !== userId) return { ok: false, error: "NOT_OWNED" } as const;
+    if (order.status !== "PAID" && order.status !== "PARTIALLY_REFUNDED") {
+      return { ok: false, error: "INVALID_TRANSITION" } as const;
+    }
+    if (!REFUND_REASONS.includes(reason)) return { ok: false, error: "INVALID_REASON" } as const;
+
+    const remaining = refundableCents(order);
+    let unallocated = remaining;
+    const lines: RefundLine[] = [];
+    for (const orderLine of order.lines) {
+      const quantity = orderLine.quantity - refundedQuantity(order, orderLine.productId);
+      if (quantity <= 0) continue;
+      const allocated = Math.min(orderLine.unitPriceCents * quantity, unallocated);
+      lines.push({ productId: orderLine.productId, quantity, amountCents: allocated });
+      unallocated -= allocated;
+    }
+    const refund = appendRefund(
+      data,
+      order,
+      lines,
+      remaining,
+      reason,
+      `full:${order.id}:${order.refunds.length}`,
+      now,
+    );
+    return { ok: true, order, refund, replayed: false } as const;
   });
 }
 

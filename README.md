@@ -6,8 +6,8 @@ A product-shaped full-stack demo built with **Next.js (App Router) + React + Typ
 
 - **Authentication** — registration and login with scrypt-hashed passwords (`node:crypto`, per-user salt, constant-time comparison), `httpOnly` session cookies, 7-day session expiry, and per-email login rate limiting (5 failures per 10 minutes, cleared on success).
 - **Storefront & cart** — server-defined product catalog priced in integer cents; the client cart persists in `localStorage`, but prices are always re-derived server-side at checkout.
-- **Checkout state machine** — orders move `PENDING → PAID → REFUNDED`, or `PENDING → EXPIRED` when their inventory hold lapses. Checkout is idempotent: replaying the same idempotency key returns the existing order instead of creating a duplicate.
-- **Mock PSP callbacks** — payment confirmation arrives as an HMAC-SHA256-signed webhook (`POST /api/webhooks/psp`, signature over the raw body, constant-time verification). Duplicate callbacks are acknowledged without re-applying; a late callback cannot resurrect a refunded order. Refunds issue a mock refund reference.
+- **Checkout state machine** — orders move `PENDING → PAID → PARTIALLY_REFUNDED → REFUNDED`, or `PENDING → EXPIRED` when their inventory hold lapses. Checkout is idempotent: replaying the same idempotency key returns the existing order instead of creating a duplicate.
+- **Mock PSP callbacks** — payment confirmation arrives as an HMAC-SHA256-signed webhook (`POST /api/webhooks/psp`, signature over the raw body, constant-time verification). Duplicate callbacks are acknowledged without re-applying; a late callback cannot resurrect a refunded order. Refunds issue a mock refund reference per ledger entry.
 - **Order history** — signed-in users see their orders; the orders page redirects to `/login` when unauthenticated.
 
 ## Inventory reservations
@@ -17,6 +17,21 @@ Products carry stock, and checkout **reserves** it atomically: the availability 
 Worked example: with 1 backpack on hand, checkout A reserves it (`available: 0`); checkout B for the same backpack fails with `INSUFFICIENT_STOCK { requested: 1, available: 0 }`. Ten minutes later A's hold expires, the unit returns to availability, and B's retry succeeds.
 
 Honest boundary: the critical section is a synchronous in-process store update — the single-process analogue of a database `SELECT ... FOR UPDATE` plus a reservation row. A multi-instance deployment would need that transaction in a real database; the reservation semantics (TTL, expiry, capture-deduct, refund-restock) carry over unchanged.
+
+## Partial refunds and the refund ledger
+
+Refunds are **ledger entries**, not a single status flip. Every refund appends an entry to the order's ledger — refund id, the order lines it returned, integer-cent amount, reason (`RETURN`, `DAMAGED`, `DUPLICATE_CHARGE`, `PRICE_ADJUSTMENT`, `OTHER`), a mock-PSP refund reference, an idempotency key, and a timestamp — and everything else is derived from that ledger: refunded totals, per-line returned quantities, and the order status (`PAID` → `PARTIALLY_REFUNDED` → `REFUNDED` when the ledger sum reaches the captured total).
+
+Two request forms, exactly one per refund (`POST /api/orders/:id/refund`):
+
+- **Line refunds** — `{ lines: [{ productId, quantity }], reason, idempotencyKey }`: the amount is priced from the order's own lines, and returned units restock. A line can never return more units than were bought, counted cumulatively across the ledger (`EXCEEDS_LINE_QUANTITY`, HTTP 422, names the refundable remainder).
+- **Amount refunds** — `{ amountCents, reason, idempotencyKey }`: refund cents with no goods returned (a price adjustment, a goodwill credit); nothing restocks.
+
+Both forms share one cumulative cap: total refunds never exceed the captured total (`EXCEEDS_REFUNDABLE`, HTTP 422). Replaying the same idempotency key with the same request returns the original entry without double-refunding or double-restocking — including a replay of the refund that completed the order — while reusing the key for a different request is rejected (`IDEMPOTENCY_KEY_REUSED`, HTTP 409). Posting with no body refunds everything still refundable in one entry (remaining cents allocated across the remaining lines, all outstanding units restocked). The orders page shows the ledger, the refundable balance, per-line "Refund 1 ×" buttons, and a "Refund all remaining" button.
+
+Worked example: an order of 3 mugs + 2 sticker packs captures at $66.95. Refunding 1 mug appends a $18.99 `RETURN` entry, restocks one mug, and the order reads `PARTIALLY_REFUNDED` with $47.96 still refundable. Refunding the remaining 2 mugs and 2 sticker packs appends a $47.96 entry; the ledger now sums to $66.95, so the order is `REFUNDED` and refuses further refunds. A $50.00 amount refund in between would have left only $16.95 refundable — a further mug refund ($18.99) would be rejected with `EXCEEDS_REFUNDABLE`, while a sticker pack ($4.99) would still fit.
+
+Honest boundary: the PSP is a mock — refund references are local identifiers and no funds move. The ledger models the bookkeeping a real integration would reconcile against provider refund objects; it does not talk to one.
 
 ## Architecture
 
@@ -42,7 +57,7 @@ npm run build   # next build
 npm run dev     # http://localhost:3000
 ```
 
-Demo flow: register an account, add products to the cart, check out (order starts `PENDING`), click **Simulate PSP capture** (the demo stand-in that signs a callback exactly like the provider would and feeds it through the same verification path), then open **Orders** to see the `PAID` order and refund it.
+Demo flow: register an account, add products to the cart, check out (order starts `PENDING`), click **Simulate PSP capture** (the demo stand-in that signs a callback exactly like the provider would and feeds it through the same verification path), then open **Orders** to see the `PAID` order, refund single units line by line, and watch the refund ledger and status move through `PARTIALLY_REFUNDED` to `REFUNDED`.
 
 Set `PSP_WEBHOOK_SECRET` to change the callback signing secret (a demo default is used otherwise) and `CHECKOUT_DEMO_DATA` to move the JSON data file (default `./data/store.json`).
 
@@ -56,4 +71,4 @@ Set `PSP_WEBHOOK_SECRET` to change the callback signing secret (a demo default i
 
 ## Tests
 
-`npm test` (34 tests) covers: password hashing and session lifecycle, registration validation, login rate-limit windows, server-side pricing, checkout idempotency, inventory reservations (atomic holds, TTL expiry at the exact instant, capture deduction, refund restock, late-capture rejection, and concurrent races for the last unit), callback signature rejection (tampered body, wrong secret, missing signature), duplicate-callback acknowledgement, refund transition guards, JSON persistence round-trips, and storefront rendering/cart interaction via React Testing Library.
+`npm test` (47 tests) covers: password hashing and session lifecycle, registration validation, login rate-limit windows, server-side pricing, checkout idempotency, inventory reservations (atomic holds, TTL expiry at the exact instant, capture deduction, refund restock, late-capture rejection, and concurrent races for the last unit), callback signature rejection (tampered body, wrong secret, missing signature), duplicate-callback acknowledgement (including after a partial refund), partial refunds (ledger-derived status, cumulative amount and per-line quantity caps, idempotent replay and key-reuse conflicts, mixed line/amount refunds, remainder settlement, integer-cent conservation, and pre-ledger store migration), refund transition guards, JSON persistence round-trips, and storefront rendering/cart interaction via React Testing Library.

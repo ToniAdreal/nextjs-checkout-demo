@@ -28,8 +28,33 @@ export class JsonStore {
       return {
         users: parsed.users ?? [],
         sessions: parsed.sessions ?? [],
-        // Orders written before reservations existed load with no hold.
-        orders: (parsed.orders ?? []).map((o) => ({ ...o, reservation: o.reservation ?? null })),
+        // Orders written before reservations existed load with no hold, and
+        // orders written before the refund ledger existed get one synthesized
+        // full-refund entry when they were already REFUNDED, so derived
+        // refund totals stay correct after the upgrade.
+        orders: (parsed.orders ?? []).map((o) => ({
+          ...o,
+          reservation: o.reservation ?? null,
+          refunds:
+            o.refunds ??
+            (o.status === "REFUNDED" && o.refundRef
+              ? [
+                  {
+                    id: `rfd_legacy_${o.refundRef}`,
+                    lines: o.lines.map((l) => ({
+                      productId: l.productId,
+                      quantity: l.quantity,
+                      amountCents: l.unitPriceCents * l.quantity,
+                    })),
+                    amountCents: o.totalCents,
+                    reason: "OTHER" as const,
+                    refundRef: o.refundRef,
+                    idempotencyKey: `legacy:${o.refundRef}`,
+                    createdAt: o.updatedAt,
+                  },
+                ]
+              : []),
+        })),
         inventory: { ...seedInventory(), ...(parsed.inventory ?? {}) },
       };
     }
