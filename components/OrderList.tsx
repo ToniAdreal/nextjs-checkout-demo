@@ -78,6 +78,19 @@ export default function OrderList({ initialOrders }: { initialOrders: Order[] })
                   );
                 })}
               </ul>
+              {order.pricing ? (
+                <ul aria-label="Order total breakdown">
+                  <li>Subtotal: {formatCents(order.pricing.subtotalCents)}</li>
+                  {order.pricing.discountCents > 0 ? (
+                    <li>
+                      Discount ({order.pricing.promoCode}): −{formatCents(order.pricing.discountCents)}
+                    </li>
+                  ) : null}
+                  <li>Tax: {formatCents(order.pricing.taxCents)}</li>
+                  <li>Shipping: {order.pricing.shippingCents === 0 ? "Free" : formatCents(order.pricing.shippingCents)}</li>
+                  <li>Total: {formatCents(order.pricing.totalCents)}</li>
+                </ul>
+              ) : null}
               {order.reservation ? (
                 <p>
                   Inventory hold: {order.reservation.status}

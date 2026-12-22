@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { unpricedBreakdown } from "./pricing";
 import { PRODUCTS } from "./products";
 import type { StoreData } from "./types";
 
@@ -34,6 +35,9 @@ export class JsonStore {
         // refund totals stay correct after the upgrade.
         orders: (parsed.orders ?? []).map((o) => ({
           ...o,
+          // Orders written before pricing breakdowns existed were charged
+          // the plain subtotal; synthesize the matching zeroed breakdown.
+          pricing: o.pricing ?? unpricedBreakdown(o.lines),
           reservation: o.reservation ?? null,
           refunds:
             o.refunds ??

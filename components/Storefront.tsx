@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { addToCart, cartCount, setQuantity } from "@/lib/cart";
+import { DEFAULT_PRICING, priceOrder } from "@/lib/pricing";
 import { PRODUCTS, formatCents } from "@/lib/products";
 import type { CartItem, Order } from "@/lib/types";
 
@@ -13,6 +14,8 @@ export default function Storefront() {
   const [message, setMessage] = useState<string>("");
   const [lastOrder, setLastOrder] = useState<Order | null>(null);
   const [availability, setAvailability] = useState<Record<string, number>>({});
+  const [promoCode, setPromoCode] = useState("");
+  const [region, setRegion] = useState("CA");
 
   useEffect(() => {
     try {
@@ -42,10 +45,17 @@ export default function Storefront() {
     localStorage.setItem(CART_KEY, JSON.stringify(cart));
   }, [cart]);
 
-  const totalCents = cart.reduce((sum, item) => {
+  // Live breakdown preview with the same pricing rules the server applies;
+  // the server still re-prices from its own catalog at checkout.
+  const previewLines = cart.flatMap((item) => {
     const product = PRODUCTS.find((p) => p.id === item.productId);
-    return sum + (product ? product.priceCents * item.quantity : 0);
-  }, 0);
+    return product
+      ? [{ productId: product.id, name: product.name, unitPriceCents: product.priceCents, quantity: item.quantity }]
+      : [];
+  });
+  const preview = previewLines.length
+    ? priceOrder(previewLines, DEFAULT_PRICING, { promoCode: promoCode || undefined, region }, new Date())
+    : null;
 
   async function checkout() {
     setMessage("");
@@ -53,7 +63,7 @@ export default function Storefront() {
     const res = await fetch("/api/checkout", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ items: cart, idempotencyKey }),
+      body: JSON.stringify({ items: cart, idempotencyKey, promoCode: promoCode.trim() || undefined, region }),
     });
     const data = await res.json().catch(() => null);
     if (!res.ok) {
@@ -146,7 +156,40 @@ export default function Storefront() {
                 );
               })}
             </ul>
-            <p>Total: {formatCents(totalCents)}</p>
+            <p>
+              <label>
+                Promo code{" "}
+                <input value={promoCode} onChange={(e) => setPromoCode(e.target.value)} placeholder="WELCOME10" />
+              </label>{" "}
+              <label>
+                Region{" "}
+                <select value={region} onChange={(e) => setRegion(e.target.value)}>
+                  {Object.keys(DEFAULT_PRICING.taxRatesBps).map((code) => (
+                    <option key={code} value={code}>
+                      {code}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </p>
+            {preview?.ok ? (
+              <ul aria-label="Order total breakdown">
+                <li>Subtotal: {formatCents(preview.pricing.subtotalCents)}</li>
+                {preview.pricing.discountCents > 0 ? (
+                  <li>
+                    Discount ({preview.pricing.promoCode}): −{formatCents(preview.pricing.discountCents)}
+                  </li>
+                ) : null}
+                <li>
+                  Tax ({preview.pricing.region} {(preview.pricing.taxRateBps / 100).toFixed(2)}%):{" "}
+                  {formatCents(preview.pricing.taxCents)}
+                </li>
+                <li>Shipping: {preview.pricing.shippingCents === 0 ? "Free" : formatCents(preview.pricing.shippingCents)}</li>
+                <li>Total: {formatCents(preview.pricing.totalCents)}</li>
+              </ul>
+            ) : preview ? (
+              <p role="alert">Promo not applied: {preview.error}</p>
+            ) : null}
             <button type="button" onClick={checkout}>
               Check out
             </button>

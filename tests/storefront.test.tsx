@@ -28,7 +28,12 @@ describe("Storefront", () => {
     await user.click(addButtons[1]);
 
     await waitFor(() => expect(screen.getByText(/Cart \(2\)/)).toBeInTheDocument());
-    expect(screen.getByText(/Total: \$37\.98/)).toBeInTheDocument();
+    // Breakdown preview: subtotal $37.98 + CA tax $2.75 + shipping $3.99.
+    expect(screen.getByText(/Subtotal: \$37\.98/)).toBeInTheDocument();
+    expect(screen.getByText(/Tax \(CA 7\.25%\): \$2\.75/)).toBeInTheDocument();
+    expect(screen.getByText(/Shipping: \$3\.99/)).toBeInTheDocument();
+    expect(screen.getByText(/Total: \$44\.72/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Promo code/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Check out" })).toBeInTheDocument();
   });
 

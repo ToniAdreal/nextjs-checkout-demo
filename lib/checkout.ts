@@ -1,7 +1,8 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { DEFAULT_PRICING, priceOrder, unpricedBreakdown, type PricingConfig } from "./pricing";
 import { PRODUCTS, findProduct } from "./products";
 import type { JsonStore } from "./store";
-import type { CartItem, Order, OrderLine, RefundEntry, RefundLine, RefundReason, StoreData } from "./types";
+import type { CartItem, Order, OrderLine, OrderPricing, RefundEntry, RefundLine, RefundReason, StoreData } from "./types";
 
 /**
  * Order lifecycle:
@@ -124,11 +125,24 @@ export interface StockShortage {
 export type CheckoutResult =
   | { ok: true; order: Order; created: boolean }
   | { ok: false; error: "EMPTY_CART" | "UNKNOWN_PRODUCT" | "INVALID_QUANTITY" | "MISSING_IDEMPOTENCY_KEY" }
+  | { ok: false; error: "UNKNOWN_PROMO" | "PROMO_EXPIRED" | "PROMO_ALREADY_USED" | "UNKNOWN_REGION" }
+  | { ok: false; error: "PROMO_MIN_SUBTOTAL"; minSubtotalCents: number; subtotalCents: number }
   | { ok: false; error: "INSUFFICIENT_STOCK"; shortages: StockShortage[] };
 
 export interface CheckoutOptions {
   /** Inventory hold lifetime in ms (default 10 minutes). Must be positive and finite. */
   reservationTtlMs?: number;
+  /** At most one promo code per order; codes never stack. */
+  promoCode?: string;
+  /** Tax region code, looked up in the pricing config's rate table. */
+  region?: string;
+  /**
+   * Pricing rules (promos, tax rates, shipping tiers). Supplying a config,
+   * a promo code, or a region prices the order with it (defaulting to
+   * DEFAULT_PRICING); with none of the three the order keeps the legacy
+   * subtotal-only total and a zeroed breakdown.
+   */
+  pricing?: PricingConfig;
 }
 
 /**
@@ -180,11 +194,33 @@ export function createCheckout(
       const product = findProduct(productId)!;
       return { productId: product.id, name: product.name, unitPriceCents: product.priceCents, quantity };
     });
+
+    const pricingConfig = options.pricing ?? DEFAULT_PRICING;
+    let pricing: OrderPricing;
+    if (options.pricing || options.promoCode || options.region) {
+      const priced = priceOrder(lines, pricingConfig, { promoCode: options.promoCode, region: options.region }, now);
+      if (!priced.ok) return priced;
+      pricing = priced.pricing;
+      // Single-use codes: one live order per user. An expired order never
+      // captured, so it frees the code; the idempotent-replay check above
+      // already returned this checkout's own order before this point.
+      const promo = pricingConfig.promos.find((p) => p.code.toUpperCase() === pricing.promoCode);
+      if (promo?.singleUsePerUser) {
+        const used = data.orders.some(
+          (o) => o.userId === userId && o.status !== "EXPIRED" && o.pricing?.promoCode === pricing.promoCode,
+        );
+        if (used) return { ok: false, error: "PROMO_ALREADY_USED" } as const;
+      }
+    } else {
+      pricing = unpricedBreakdown(lines);
+    }
+
     const order: Order = {
       id: `ord_${randomBytes(8).toString("hex")}`,
       userId,
       lines,
-      totalCents: lines.reduce((sum, l) => sum + l.unitPriceCents * l.quantity, 0),
+      totalCents: pricing.totalCents,
+      pricing,
       status: "PENDING",
       idempotencyKey,
       captureRef: null,
@@ -281,9 +317,49 @@ export function refundedCents(order: Order): number {
   return order.refunds.reduce((sum, r) => sum + r.amountCents, 0);
 }
 
-/** Captured money still refundable: total minus the ledger sum. */
+/**
+ * Most that can ever be refunded: the charged total minus shipping when
+ * the order's pricing keeps shipping non-refundable (the default).
+ */
+export function refundableCapCents(order: Order): number {
+  const shipping = order.pricing && !order.pricing.refundShipping ? order.pricing.shippingCents : 0;
+  return order.totalCents - shipping;
+}
+
+/** Captured money still refundable: the refundable cap minus the ledger sum. */
 export function refundableCents(order: Order): number {
-  return order.totalCents - refundedCents(order);
+  return refundableCapCents(order) - refundedCents(order);
+}
+
+/**
+ * What one order line can return in total: its subtotal with the allocated
+ * discount removed and allocated tax added back (plus allocated shipping
+ * when the pricing refunds shipping). Legacy orders without a breakdown
+ * fall back to the plain line subtotal.
+ */
+function lineRefundableCents(order: Order, productId: string): number {
+  const priced = order.pricing?.lines.find((l) => l.productId === productId);
+  if (!priced) {
+    const line = order.lines.find((l) => l.productId === productId)!;
+    return line.unitPriceCents * line.quantity;
+  }
+  return (
+    priced.subtotalCents -
+    priced.discountCents +
+    priced.taxCents +
+    (order.pricing.refundShipping ? priced.shippingCents : 0)
+  );
+}
+
+/**
+ * Value of the first `returned` units of a line, cumulative-rounded half-up
+ * so per-unit refunds differ by at most a cent and returning every unit
+ * returns exactly the line's refundable total.
+ */
+function lineReturnedValueCents(order: Order, productId: string, returned: number): number {
+  const line = order.lines.find((l) => l.productId === productId)!;
+  const total = lineRefundableCents(order, productId);
+  return Math.floor((total * returned * 2 + line.quantity) / (line.quantity * 2));
 }
 
 /** Units of one product already returned across all ledger entries. */
@@ -371,7 +447,7 @@ function appendRefund(
   order.refunds.push(entry);
   order.refundRef = entry.refundRef;
   order.updatedAt = now.toISOString();
-  order.status = refundedCents(order) >= order.totalCents ? "REFUNDED" : "PARTIALLY_REFUNDED";
+  order.status = refundedCents(order) >= refundableCapCents(order) ? "REFUNDED" : "PARTIALLY_REFUNDED";
   if (order.reservation?.status === "CONSUMED") {
     for (const line of lines) {
       if (line.quantity > 0) {
@@ -454,7 +530,12 @@ export function createRefund(
             refundableQuantity,
           } as const;
         }
-        const lineAmount = orderLine.unitPriceCents * quantity;
+        // Price returned units from the line's allocated share of the
+        // charged total (discount removed, tax added back), not list price.
+        const alreadyReturned = refundedQuantity(order, productId);
+        const lineAmount =
+          lineReturnedValueCents(order, productId, alreadyReturned + quantity) -
+          lineReturnedValueCents(order, productId, alreadyReturned);
         lines.push({ productId, quantity, amountCents: lineAmount });
         amountCents += lineAmount;
       }
@@ -504,7 +585,10 @@ export function refundOrder(
     for (const orderLine of order.lines) {
       const quantity = orderLine.quantity - refundedQuantity(order, orderLine.productId);
       if (quantity <= 0) continue;
-      const allocated = Math.min(orderLine.unitPriceCents * quantity, unallocated);
+      const lineRemaining =
+        lineRefundableCents(order, orderLine.productId) -
+        lineReturnedValueCents(order, orderLine.productId, refundedQuantity(order, orderLine.productId));
+      const allocated = Math.min(lineRemaining, unallocated);
       lines.push({ productId: orderLine.productId, quantity, amountCents: allocated });
       unallocated -= allocated;
     }

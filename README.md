@@ -9,6 +9,7 @@ A product-shaped full-stack demo built with **Next.js (App Router) + React + Typ
 - **Checkout state machine** — orders move `PENDING → PAID → PARTIALLY_REFUNDED → REFUNDED`, or `PENDING → EXPIRED` when their inventory hold lapses. Checkout is idempotent: replaying the same idempotency key returns the existing order instead of creating a duplicate.
 - **Mock PSP callbacks** — payment confirmation arrives as an HMAC-SHA256-signed webhook (`POST /api/webhooks/psp`, signature over the raw body, constant-time verification). Duplicate callbacks are acknowledged without re-applying; a late callback cannot resurrect a refunded order. Refunds issue a mock refund reference per ledger entry.
 - **Order history** — signed-in users see their orders; the orders page redirects to `/login` when unauthenticated.
+- **Pricing** — promo codes, region tax, and shipping tiers with a persisted cent-exact total breakdown (see below).
 
 ## Inventory reservations
 
@@ -33,6 +34,16 @@ Worked example: an order of 3 mugs + 2 sticker packs captures at $66.95. Refundi
 
 Honest boundary: the PSP is a mock — refund references are local identifiers and no funds move. The ledger models the bookkeeping a real integration would reconcile against provider refund objects; it does not talk to one.
 
+## Promotions, tax, and shipping
+
+Checkout prices an order through injected rules (`lib/pricing.ts`, sample defaults in `DEFAULT_PRICING`): **promo codes** (percent or fixed-amount, minimum subtotal, expiry, optional single-use-per-user; at most one code per order — codes never stack, and a multi-code API request is rejected as `MULTIPLE_PROMOS`), **region tax** (a rate table in basis points; tax is computed once on the *discounted* subtotal and rounds half-up per order), and **shipping tiers** by discounted subtotal with a free-shipping threshold (reaching it exactly ships free). The storefront takes a promo code and region and previews the breakdown with the same pricing function the server re-runs at checkout; `POST /api/checkout` accepts `{ promoCode, region }`.
+
+Every order persists its breakdown — `{ subtotalCents, discountCents, taxCents, shippingCents, totalCents }` plus a per-line allocation of discount, tax, and shipping by largest remainder, so line shares always sum exactly to the order amounts. Refunds reconcile against that allocation: returning a unit refunds its share of what was actually charged (discount removed, tax added back), cumulative-rounded so returning every unit returns exactly the line's refundable total. Shipping is non-refundable by default (`refundShipping` in the pricing config changes that), so the refundable cap is the charged total minus shipping and a fully line-refunded order still lands `REFUNDED`. A single-use code is freed if its order expires uncaptured; orders written before pricing existed load with a synthesized zeroed breakdown, and checkout without pricing options keeps the legacy subtotal-only total.
+
+Worked example: 3 mugs + 2 sticker packs subtotal $66.95. `WELCOME10`-style 10% off takes $6.70 (half-up), CA tax at 7.25% on the discounted $60.25 is $4.37, shipping is $3.99, total **$68.61**. Refunding one mug returns $18.33 — its allocated share (line subtotal $56.97 − $5.70 discount + $3.72 tax = $54.99 over 3 units) — not the $18.99 list price.
+
+Honest boundary: the tax rates and promo table are sample configuration for the demo, not a tax engine or a promotions platform; a real deployment injects its own tables (and its own tax jurisdiction logic) through `PricingConfig`.
+
 ## Architecture
 
 ```mermaid
@@ -46,7 +57,7 @@ flowchart LR
   Webhook --> Checkout
 ```
 
-Domain logic lives in framework-free modules under `lib/` (`auth.ts`, `checkout.ts`, `store.ts`, `cart.ts`), so the security- and money-critical paths are unit-tested without booting Next.js. Route handlers under `app/api/` are thin adapters over those modules.
+Domain logic lives in framework-free modules under `lib/` (`auth.ts`, `checkout.ts`, `pricing.ts`, `store.ts`, `cart.ts`), so the security- and money-critical paths are unit-tested without booting Next.js. Route handlers under `app/api/` are thin adapters over those modules.
 
 ## Run it
 
@@ -71,4 +82,4 @@ Set `PSP_WEBHOOK_SECRET` to change the callback signing secret (a demo default i
 
 ## Tests
 
-`npm test` (47 tests) covers: password hashing and session lifecycle, registration validation, login rate-limit windows, server-side pricing, checkout idempotency, inventory reservations (atomic holds, TTL expiry at the exact instant, capture deduction, refund restock, late-capture rejection, and concurrent races for the last unit), callback signature rejection (tampered body, wrong secret, missing signature), duplicate-callback acknowledgement (including after a partial refund), partial refunds (ledger-derived status, cumulative amount and per-line quantity caps, idempotent replay and key-reuse conflicts, mixed line/amount refunds, remainder settlement, integer-cent conservation, and pre-ledger store migration), refund transition guards, JSON persistence round-trips, and storefront rendering/cart interaction via React Testing Library.
+`npm test` (63 tests) covers: password hashing and session lifecycle, registration validation, login rate-limit windows, server-side pricing, checkout idempotency, inventory reservations (atomic holds, TTL expiry at the exact instant, capture deduction, refund restock, late-capture rejection, and concurrent races for the last unit), callback signature rejection (tampered body, wrong secret, missing signature), duplicate-callback acknowledgement (including after a partial refund), promotions/tax/shipping pricing (percent and fixed codes, minimum-subtotal and expiry rejection, single-use redemption and expiry freeing the code, tax on the discounted subtotal, shipping tiers and the exact free-shipping threshold, largest-remainder line allocation, refund allocation against the breakdown with shipping kept or returned, and pre-pricing store migration), partial refunds (ledger-derived status, cumulative amount and per-line quantity caps, idempotent replay and key-reuse conflicts, mixed line/amount refunds, remainder settlement, integer-cent conservation, and pre-ledger store migration), refund transition guards, JSON persistence round-trips, and storefront rendering/cart interaction via React Testing Library.

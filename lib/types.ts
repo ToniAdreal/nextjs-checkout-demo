@@ -81,11 +81,43 @@ export interface OrderLine {
   quantity: number;
 }
 
+/** One line's allocated share of an order's discount, tax, and shipping. */
+export interface PricedLine {
+  productId: string;
+  subtotalCents: number;
+  discountCents: number;
+  taxCents: number;
+  shippingCents: number;
+  /** subtotal - discount + tax + shipping; lines sum to the order total. */
+  totalCents: number;
+}
+
+/**
+ * Persisted order total breakdown: subtotal - discount + tax + shipping =
+ * total, each component also allocated per line so refunds reconcile to
+ * the cent against what was actually charged.
+ */
+export interface OrderPricing {
+  promoCode: string | null;
+  region: string | null;
+  taxRateBps: number;
+  subtotalCents: number;
+  discountCents: number;
+  taxCents: number;
+  shippingCents: number;
+  totalCents: number;
+  /** Whether line refunds return the allocated shipping share. */
+  refundShipping: boolean;
+  lines: PricedLine[];
+}
+
 export interface Order {
   id: string;
   userId: string;
   lines: OrderLine[];
+  /** Charged total; always equals pricing.totalCents. */
   totalCents: number;
+  pricing: OrderPricing;
   status: OrderStatus;
   /** Client-supplied key making checkout retries safe (same key → same order). */
   idempotencyKey: string;
