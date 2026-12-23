@@ -16,6 +16,9 @@ export default function Storefront() {
   const [availability, setAvailability] = useState<Record<string, number>>({});
   const [promoCode, setPromoCode] = useState("");
   const [region, setRegion] = useState("CA");
+  const [giftCardCode, setGiftCardCode] = useState("");
+  const [giftCard, setGiftCard] = useState<{ balanceCents: number; status: string; version: number; last4: string } | null>(null);
+  const [giftCardMessage, setGiftCardMessage] = useState("");
 
   useEffect(() => {
     try {
@@ -63,7 +66,14 @@ export default function Storefront() {
     const res = await fetch("/api/checkout", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ items: cart, idempotencyKey, promoCode: promoCode.trim() || undefined, region }),
+      body: JSON.stringify({
+        items: cart,
+        idempotencyKey,
+        promoCode: promoCode.trim() || undefined,
+        region,
+        giftCardCode: giftCardCode.trim() || undefined,
+        giftCardExpectedVersion: giftCard && giftCardCode.trim() ? giftCard.version : undefined,
+      }),
     });
     const data = await res.json().catch(() => null);
     if (!res.ok) {
@@ -77,8 +87,29 @@ export default function Storefront() {
       return;
     }
     setLastOrder(data.order as Order);
+    setGiftCard(null);
+    setGiftCardCode("");
     setCart([]);
     setMessage(`Order ${data.order.id} created (PENDING). Simulate the PSP capture below to mark it PAID.`);
+  }
+
+  async function checkGiftCard() {
+    setGiftCardMessage("");
+    const res = await fetch("/api/gift-cards/balance", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: giftCardCode.trim() }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.card) {
+      setGiftCard(null);
+      setGiftCardMessage(`Gift card not recognized: ${data?.error ?? res.status}`);
+      return;
+    }
+    setGiftCard(data.card);
+    setGiftCardMessage(
+      `Gift card ••••${data.card.last4}: ${formatCents(data.card.balanceCents)} available (${data.card.status}).`,
+    );
   }
 
   async function simulateCapture() {
@@ -172,6 +203,23 @@ export default function Storefront() {
                 </select>
               </label>
             </p>
+            <p>
+              <label>
+                Gift card{" "}
+                <input
+                  value={giftCardCode}
+                  onChange={(e) => {
+                    setGiftCardCode(e.target.value);
+                    setGiftCard(null);
+                  }}
+                  placeholder="GC-XXXXX-XXXXX-XXXXX-XXXXX"
+                />
+              </label>{" "}
+              <button type="button" disabled={!giftCardCode.trim()} onClick={checkGiftCard}>
+                Check balance
+              </button>
+            </p>
+            {giftCardMessage ? <p role="status">{giftCardMessage}</p> : null}
             {preview?.ok ? (
               <ul aria-label="Order total breakdown">
                 <li>Subtotal: {formatCents(preview.pricing.subtotalCents)}</li>
@@ -186,6 +234,17 @@ export default function Storefront() {
                 </li>
                 <li>Shipping: {preview.pricing.shippingCents === 0 ? "Free" : formatCents(preview.pricing.shippingCents)}</li>
                 <li>Total: {formatCents(preview.pricing.totalCents)}</li>
+                {giftCard && giftCard.status === "active" ? (
+                  <>
+                    <li>
+                      Gift card: −{formatCents(Math.min(giftCard.balanceCents, preview.pricing.totalCents))}
+                    </li>
+                    <li>
+                      Charged to card:{" "}
+                      {formatCents(preview.pricing.totalCents - Math.min(giftCard.balanceCents, preview.pricing.totalCents))}
+                    </li>
+                  </>
+                ) : null}
               </ul>
             ) : preview ? (
               <p role="alert">Promo not applied: {preview.error}</p>

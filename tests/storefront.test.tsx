@@ -34,6 +34,8 @@ describe("Storefront", () => {
     expect(screen.getByText(/Shipping: \$3\.99/)).toBeInTheDocument();
     expect(screen.getByText(/Total: \$44\.72/)).toBeInTheDocument();
     expect(screen.getByLabelText(/Promo code/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Gift card/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Check balance" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Check out" })).toBeInTheDocument();
   });
 

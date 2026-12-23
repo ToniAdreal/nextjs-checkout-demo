@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { creditGiftCard, debitGiftCard, spendableGiftCard, type GiftCardError } from "./giftCards";
 import { DEFAULT_PRICING, priceOrder, unpricedBreakdown, type PricingConfig } from "./pricing";
 import { PRODUCTS, findProduct } from "./products";
 import type { JsonStore } from "./store";
@@ -99,6 +100,12 @@ function sweepExpired(data: StoreData, now: Date): string[] {
     if (Date.parse(order.reservation.expiresAt) <= now.getTime()) {
       order.reservation = { ...order.reservation, status: "EXPIRED" };
       order.status = "EXPIRED";
+      // The gift-card share was debited at checkout; an order that never
+      // captures releases it back to the card ledger in the same sweep.
+      if (order.giftCardId && order.pricing.giftCardCents > 0) {
+        const card = data.giftCards.find((c) => c.id === order.giftCardId);
+        if (card) creditGiftCard(card, order.pricing.giftCardCents, "RELEASE", order.id, now);
+      }
       order.updatedAt = now.toISOString();
       expired.push(order.id);
     }
@@ -127,7 +134,8 @@ export type CheckoutResult =
   | { ok: false; error: "EMPTY_CART" | "UNKNOWN_PRODUCT" | "INVALID_QUANTITY" | "MISSING_IDEMPOTENCY_KEY" }
   | { ok: false; error: "UNKNOWN_PROMO" | "PROMO_EXPIRED" | "PROMO_ALREADY_USED" | "UNKNOWN_REGION" }
   | { ok: false; error: "PROMO_MIN_SUBTOTAL"; minSubtotalCents: number; subtotalCents: number }
-  | { ok: false; error: "INSUFFICIENT_STOCK"; shortages: StockShortage[] };
+  | { ok: false; error: "INSUFFICIENT_STOCK"; shortages: StockShortage[] }
+  | { ok: false; error: GiftCardError };
 
 export interface CheckoutOptions {
   /** Inventory hold lifetime in ms (default 10 minutes). Must be positive and finite. */
@@ -143,6 +151,20 @@ export interface CheckoutOptions {
    * subtotal-only total and a zeroed breakdown.
    */
   pricing?: PricingConfig;
+  /**
+   * Gift-card / store-credit code to spend first: the balance covers as
+   * much of the total as it can and the payment card is charged the rest
+   * (`pricing.giftCardCents` + `pricing.cardCents` = `pricing.totalCents`).
+   * The debit lands with order creation; if the order expires uncaptured
+   * the share is released back to the card.
+   */
+  giftCardCode?: string;
+  /**
+   * Version seen at balance lookup. A mismatch means the balance moved
+   * since (another checkout spent it) and checkout is refused with
+   * GIFT_CARD_VERSION_CONFLICT instead of double-spending.
+   */
+  giftCardExpectedVersion?: number;
 }
 
 /**
@@ -195,6 +217,7 @@ export function createCheckout(
       return { productId: product.id, name: product.name, unitPriceCents: product.priceCents, quantity };
     });
 
+    let pendingGiftDebit: { card: import("./types").GiftCard; amountCents: number } | null = null;
     const pricingConfig = options.pricing ?? DEFAULT_PRICING;
     let pricing: OrderPricing;
     if (options.pricing || options.promoCode || options.region) {
@@ -215,6 +238,23 @@ export function createCheckout(
       pricing = unpricedBreakdown(lines);
     }
 
+    // Gift-card split: balance first, payment card for the remainder. The
+    // card is validated and debited inside this same store update, so a
+    // refused card creates no order and a created order is always funded.
+    let giftCardId: string | null = null;
+    let giftCardLast4: string | null = null;
+    if (options.giftCardCode?.trim()) {
+      const spendable = spendableGiftCard(data, options.giftCardCode, options.giftCardExpectedVersion, now);
+      if (!spendable.ok) return spendable;
+      const applied = Math.min(spendable.card.balanceCents, pricing.totalCents);
+      pricing = { ...pricing, giftCardCents: applied, cardCents: pricing.totalCents - applied };
+      giftCardId = spendable.card.id;
+      giftCardLast4 = spendable.card.last4;
+      // Debit after the order id exists below via a pending reference:
+      // record the card now, debit once the order is built.
+      pendingGiftDebit = { card: spendable.card, amountCents: applied };
+    }
+
     const order: Order = {
       id: `ord_${randomBytes(8).toString("hex")}`,
       userId,
@@ -227,9 +267,12 @@ export function createCheckout(
       refundRef: null,
       refunds: [],
       reservation: { status: "ACTIVE", expiresAt: new Date(now.getTime() + ttlMs).toISOString() },
+      giftCardId,
+      giftCardLast4,
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
     };
+    if (pendingGiftDebit) debitGiftCard(pendingGiftDebit.card, pendingGiftDebit.amountCents, order.id, now);
     data.orders.push(order);
     return { ok: true, order, created: true } as const;
   });
@@ -435,16 +478,35 @@ function appendRefund(
   idempotencyKey: string,
   now: Date,
 ): RefundEntry {
+  // Split the refund between its funding sources. The gift-card share is
+  // proportional to how much of the order total the card funded, computed
+  // cumulatively (half-up) so partial refunds reconcile to the cent and a
+  // full refund returns exactly the gift share (less any non-refundable
+  // shipping share when shipping is kept). The rest returns to the card.
+  const giftTotal = order.pricing?.giftCardCents ?? 0;
+  const priorGiftRefunded = order.refunds.reduce((sum, r) => sum + (r.giftCardCents ?? 0), 0);
+  const cumulativeAfter = refundedCents(order) + amountCents;
+  const giftTarget =
+    giftTotal > 0 && order.totalCents > 0
+      ? Math.min(giftTotal, Math.floor((giftTotal * cumulativeAfter * 2 + order.totalCents) / (order.totalCents * 2)))
+      : 0;
+  const giftCardCents = Math.max(0, Math.min(amountCents, giftTarget - priorGiftRefunded));
   const entry: RefundEntry = {
     id: `rfd_${randomBytes(8).toString("hex")}`,
     lines,
     amountCents,
+    giftCardCents,
+    cardCents: amountCents - giftCardCents,
     reason,
     refundRef: `re_${randomBytes(8).toString("hex")}`,
     idempotencyKey,
     createdAt: now.toISOString(),
   };
   order.refunds.push(entry);
+  if (giftCardCents > 0 && order.giftCardId) {
+    const card = data.giftCards.find((c) => c.id === order.giftCardId);
+    if (card) creditGiftCard(card, giftCardCents, "REFUND", order.id, now, entry.id);
+  }
   order.refundRef = entry.refundRef;
   order.updatedAt = now.toISOString();
   order.status = refundedCents(order) >= refundableCapCents(order) ? "REFUNDED" : "PARTIALLY_REFUNDED";

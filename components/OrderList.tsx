@@ -89,6 +89,15 @@ export default function OrderList({ initialOrders }: { initialOrders: Order[] })
                   <li>Tax: {formatCents(order.pricing.taxCents)}</li>
                   <li>Shipping: {order.pricing.shippingCents === 0 ? "Free" : formatCents(order.pricing.shippingCents)}</li>
                   <li>Total: {formatCents(order.pricing.totalCents)}</li>
+                  {order.pricing.giftCardCents > 0 ? (
+                    <>
+                      <li>
+                        Gift card{order.giftCardLast4 ? ` ••••${order.giftCardLast4}` : ""}: −
+                        {formatCents(order.pricing.giftCardCents)}
+                      </li>
+                      <li>Charged to card: {formatCents(order.pricing.cardCents)}</li>
+                    </>
+                  ) : null}
                 </ul>
               ) : null}
               {order.reservation ? (
@@ -114,6 +123,9 @@ export default function OrderList({ initialOrders }: { initialOrders: Order[] })
                       <li key={entry.id}>
                         {entry.refundRef} — {formatCents(entry.amountCents)} — {entry.reason} —{" "}
                         {new Date(entry.createdAt).toLocaleString()}
+                        {entry.giftCardCents > 0
+                          ? ` (${formatCents(entry.giftCardCents)} back to gift card, ${formatCents(entry.cardCents)} to card)`
+                          : ""}
                         {entry.lines.length
                           ? ` (${entry.lines.map((l) => `${l.quantity} × ${l.productId}`).join(", ")})`
                           : " (no goods returned)"}

@@ -4,7 +4,9 @@ import { getStore } from "@/lib/store";
 import type { CartItem } from "@/lib/types";
 
 /**
- * POST /api/checkout — { items, idempotencyKey, promoCode?, region? }.
+ * POST /api/checkout — { items, idempotencyKey, promoCode?, region?,
+ * giftCardCode?, giftCardExpectedVersion? }. A gift card spends first;
+ * the payment card is charged the remainder (see pricing split).
  * At most one promo code per order: a `promoCodes` array with more than
  * one entry is rejected instead of silently stacking or picking one.
  * The created order carries the full pricing breakdown.
@@ -18,6 +20,8 @@ export async function POST(req: Request): Promise<Response> {
     promoCode?: string;
     promoCodes?: string[];
     region?: string;
+    giftCardCode?: string;
+    giftCardExpectedVersion?: number;
   } | null;
   if (!body || !Array.isArray(body.items)) return jsonError("MISSING_FIELDS", 400);
   if (Array.isArray(body.promoCodes) && body.promoCodes.length > 1) {
@@ -32,6 +36,9 @@ export async function POST(req: Request): Promise<Response> {
   const result = createCheckout(getStore(), user.id, body.items, body.idempotencyKey ?? "", new Date(), {
     promoCode,
     region: typeof body.region === "string" && body.region.trim() ? body.region : undefined,
+    giftCardCode: typeof body.giftCardCode === "string" && body.giftCardCode.trim() ? body.giftCardCode : undefined,
+    giftCardExpectedVersion:
+      typeof body.giftCardExpectedVersion === "number" ? body.giftCardExpectedVersion : undefined,
   });
   if (!result.ok) {
     if (result.error === "INSUFFICIENT_STOCK") {

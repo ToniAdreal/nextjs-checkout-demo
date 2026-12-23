@@ -10,6 +10,7 @@ A product-shaped full-stack demo built with **Next.js (App Router) + React + Typ
 - **Mock PSP callbacks** — payment confirmation arrives as an HMAC-SHA256-signed webhook (`POST /api/webhooks/psp`, signature over the raw body, constant-time verification). Duplicate callbacks are acknowledged without re-applying; a late callback cannot resurrect a refunded order. Refunds issue a mock refund reference per ledger entry.
 - **Order history** — signed-in users see their orders; the orders page redirects to `/login` when unauthenticated.
 - **Pricing** — promo codes, region tax, and shipping tiers with a persisted cent-exact total breakdown (see below).
+- **Gift cards / store credit** — prepaid balance ledger with fingerprint-only code storage and a version-guarded redemption split (see below).
 
 ## Inventory reservations
 
@@ -44,6 +45,19 @@ Worked example: 3 mugs + 2 sticker packs subtotal $66.95. `WELCOME10`-style 10% 
 
 Honest boundary: the tax rates and promo table are sample configuration for the demo, not a tax engine or a promotions platform; a real deployment injects its own tables (and its own tax jurisdiction logic) through `PricingConfig`.
 
+## Gift cards and store credit
+
+Gift cards are a **prepaid balance ledger** (`lib/giftCards.ts`). Issuing a card (`POST /api/gift-cards`, signed-in) returns the plaintext code exactly once; only its SHA-256 fingerprint and last four characters are stored. Every balance change is a ledger entry (`ISSUE` / `REDEEM` / `REFUND` / `RELEASE` / `VOID`) carrying the balance after it, so the balance re-derives by replaying the ledger. Status is derived, never stored stale: `void` is sticky, `expired` follows the clock (at or after `expiresAt` the card no longer spends), a spent card reads `redeemed`, and a refund credited to a redeemed card reactivates it. `POST /api/gift-cards/balance` returns balance, status, and `version` — the storefront's gift-card input checks the balance and previews the split before checkout.
+
+At checkout the balance **spends first**: `pricing.giftCardCents` covers as much of the total as the balance allows and `pricing.cardCents` is the remainder charged to the payment card, with `giftCardCents + cardCents = totalCents` to the cent. The debit lands in the same store update that creates the order; expired, void, empty, and unknown cards are refused by name (`GIFT_CARD_EXPIRED`, `GIFT_CARD_VOID`, `GIFT_CARD_EMPTY`, `UNKNOWN_GIFT_CARD`) and create no order. **Double-spend guard:** every ledger entry bumps the card's `version`, and checkout presents the version seen at balance lookup — a stale version is refused with `GIFT_CARD_VERSION_CONFLICT` instead of spending a balance that already moved. An order that expires uncaptured releases its gift-card share back to the ledger (`RELEASE`); idempotent checkout replay never debits twice.
+
+Refunds split back to their funding sources: each refund entry records `giftCardCents` (credited back to the card) and `cardCents` (returned to the payment card), allocated proportionally to how much of the order total the card funded, computed cumulatively with half-up rounding so partial refunds reconcile to the cent. The orders page shows the split on both the order breakdown and each refund entry.
+
+Worked example: a $20.00 gift card against two mugs ($37.98) splits `giftCardCents: 2000` + `cardCents: 1798`, leaving the card `redeemed` at $0. Refunding one mug ($18.99) credits $10.00 back to the gift card (reactivating it) and $8.99 to the payment card; refunding the second mug returns the remaining $10.00 gift share, restoring the card to $20.00. A $100.00 card against a $10.98 order (sticker pack + shipping) charges $0 to the payment card and keeps $89.02.
+
+Honest boundary: this is a demonstration ledger, not card issuance or clearing — no gift-card network, breakage accounting, or escheatment rules are modeled, and the version guard is enforced inside the single-process store update (a multi-instance deployment would use a conditional UPDATE on the version column).
+
+
 ## Architecture
 
 ```mermaid
@@ -57,7 +71,7 @@ flowchart LR
   Webhook --> Checkout
 ```
 
-Domain logic lives in framework-free modules under `lib/` (`auth.ts`, `checkout.ts`, `pricing.ts`, `store.ts`, `cart.ts`), so the security- and money-critical paths are unit-tested without booting Next.js. Route handlers under `app/api/` are thin adapters over those modules.
+Domain logic lives in framework-free modules under `lib/` (`auth.ts`, `checkout.ts`, `pricing.ts`, `giftCards.ts`, `store.ts`, `cart.ts`), so the security- and money-critical paths are unit-tested without booting Next.js. Route handlers under `app/api/` are thin adapters over those modules.
 
 ## Run it
 
@@ -82,4 +96,4 @@ Set `PSP_WEBHOOK_SECRET` to change the callback signing secret (a demo default i
 
 ## Tests
 
-`npm test` (63 tests) covers: password hashing and session lifecycle, registration validation, login rate-limit windows, server-side pricing, checkout idempotency, inventory reservations (atomic holds, TTL expiry at the exact instant, capture deduction, refund restock, late-capture rejection, and concurrent races for the last unit), callback signature rejection (tampered body, wrong secret, missing signature), duplicate-callback acknowledgement (including after a partial refund), promotions/tax/shipping pricing (percent and fixed codes, minimum-subtotal and expiry rejection, single-use redemption and expiry freeing the code, tax on the discounted subtotal, shipping tiers and the exact free-shipping threshold, largest-remainder line allocation, refund allocation against the breakdown with shipping kept or returned, and pre-pricing store migration), partial refunds (ledger-derived status, cumulative amount and per-line quantity caps, idempotent replay and key-reuse conflicts, mixed line/amount refunds, remainder settlement, integer-cent conservation, and pre-ledger store migration), refund transition guards, JSON persistence round-trips, and storefront rendering/cart interaction via React Testing Library.
+`npm test` (75 tests) covers: password hashing and session lifecycle, registration validation, login rate-limit windows, server-side pricing, checkout idempotency, inventory reservations (atomic holds, TTL expiry at the exact instant, capture deduction, refund restock, late-capture rejection, and concurrent races for the last unit), callback signature rejection (tampered body, wrong secret, missing signature), duplicate-callback acknowledgement (including after a partial refund), promotions/tax/shipping pricing (percent and fixed codes, minimum-subtotal and expiry rejection, single-use redemption and expiry freeing the code, tax on the discounted subtotal, shipping tiers and the exact free-shipping threshold, largest-remainder line allocation, refund allocation against the breakdown with shipping kept or returned, and pre-pricing store migration), partial refunds (ledger-derived status, cumulative amount and per-line quantity caps, idempotent replay and key-reuse conflicts, mixed line/amount refunds, remainder settlement, integer-cent conservation, and pre-ledger store migration), refund transition guards, gift cards/store credit (fingerprint-only storage, balance lookup, partial and full-coverage checkout splits, expired/void/unknown refusal, stale-version double-spend guard, idempotent-replay single debit, expired-order release, proportional refund split back to card and payment card, and ledger-sum conservation), JSON persistence round-trips, and storefront rendering/cart interaction via React Testing Library.

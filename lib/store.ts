@@ -35,11 +35,19 @@ export class JsonStore {
         // refund totals stay correct after the upgrade.
         orders: (parsed.orders ?? []).map((o) => ({
           ...o,
+          giftCardId: o.giftCardId ?? null,
+          giftCardLast4: o.giftCardLast4 ?? null,
           // Orders written before pricing breakdowns existed were charged
           // the plain subtotal; synthesize the matching zeroed breakdown.
-          pricing: o.pricing ?? unpricedBreakdown(o.lines),
+          pricing: o.pricing
+            ? {
+                ...o.pricing,
+                giftCardCents: o.pricing.giftCardCents ?? 0,
+                cardCents: o.pricing.cardCents ?? o.pricing.totalCents - (o.pricing.giftCardCents ?? 0),
+              }
+            : unpricedBreakdown(o.lines),
           reservation: o.reservation ?? null,
-          refunds:
+          refunds: (
             o.refunds ??
             (o.status === "REFUNDED" && o.refundRef
               ? [
@@ -54,15 +62,23 @@ export class JsonStore {
                     reason: "OTHER" as const,
                     refundRef: o.refundRef,
                     idempotencyKey: `legacy:${o.refundRef}`,
+                    giftCardCents: 0,
+                    cardCents: o.totalCents,
                     createdAt: o.updatedAt,
                   },
                 ]
-              : []),
+              : [])
+          ).map((r) => ({
+            ...r,
+            giftCardCents: r.giftCardCents ?? 0,
+            cardCents: r.cardCents ?? r.amountCents - (r.giftCardCents ?? 0),
+          })),
         })),
+        giftCards: parsed.giftCards ?? [],
         inventory: { ...seedInventory(), ...(parsed.inventory ?? {}) },
       };
     }
-    return { users: [], sessions: [], orders: [], inventory: seedInventory() };
+    return { users: [], sessions: [], orders: [], giftCards: [], inventory: seedInventory() };
   }
 
   /** Read-only view; mutate via `update` so changes persist. */

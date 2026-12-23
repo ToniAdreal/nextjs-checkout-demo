@@ -219,6 +219,9 @@ export function priceOrder(
       shippingCents,
       totalCents: discountedCents + taxCents + shippingCents,
       refundShipping: config.refundShipping ?? false,
+      // Gift-card split is applied by checkout, which owns the balance.
+      giftCardCents: 0,
+      cardCents: discountedCents + taxCents + shippingCents,
       lines: pricedLines,
     },
   };
@@ -241,6 +244,8 @@ export function unpricedBreakdown(lines: readonly OrderLine[]): OrderPricing {
     shippingCents: 0,
     totalCents: subtotalCents,
     refundShipping: false,
+    giftCardCents: 0,
+    cardCents: subtotalCents,
     lines: pricedLines,
   };
 }

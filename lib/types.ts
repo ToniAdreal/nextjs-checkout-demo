@@ -58,6 +58,10 @@ export interface RefundEntry {
   refundRef: string;
   /** Client-supplied key: replaying it returns this entry instead of double-refunding. */
   idempotencyKey: string;
+  /** Share of this refund credited back to the gift card (0 when none was used). */
+  giftCardCents: number;
+  /** Share returned to the payment card; giftCardCents + cardCents = amountCents. */
+  cardCents: number;
   createdAt: string;
 }
 
@@ -108,6 +112,10 @@ export interface OrderPricing {
   totalCents: number;
   /** Whether line refunds return the allocated shipping share. */
   refundShipping: boolean;
+  /** Prepaid gift-card/store-credit share of the total (balance spent first). */
+  giftCardCents: number;
+  /** Remainder charged to the payment card; giftCardCents + cardCents = totalCents. */
+  cardCents: number;
   lines: PricedLine[];
 }
 
@@ -129,14 +137,50 @@ export interface Order {
   refunds: RefundEntry[];
   /** Inventory hold for this order; null only for orders predating reservations. */
   reservation: Reservation | null;
+  /** Gift card that funded part of this order, or null. Code is never stored. */
+  giftCardId: string | null;
+  giftCardLast4: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export type GiftCardStatus = "active" | "redeemed" | "expired" | "void";
+
+export interface GiftCardLedgerEntry {
+  id: string;
+  kind: "ISSUE" | "REDEEM" | "REFUND" | "RELEASE" | "VOID";
+  /** Signed cents: credits positive, debits negative. Entries sum to the balance. */
+  amountCents: number;
+  balanceAfterCents: number;
+  orderId: string | null;
+  refundId: string | null;
+  createdAt: string;
+}
+
+/**
+ * Prepaid gift card / store credit. Only the SHA-256 fingerprint of the
+ * code is persisted; status is derived (voidedAt / expiresAt / balance).
+ * `version` increments on every ledger entry and guards redemption
+ * against double-spend (optimistic concurrency).
+ */
+export interface GiftCard {
+  id: string;
+  codeFingerprint: string;
+  last4: string;
+  initialCents: number;
+  balanceCents: number;
+  version: number;
+  expiresAt: string;
+  voidedAt: string | null;
+  createdAt: string;
+  ledger: GiftCardLedgerEntry[];
 }
 
 export interface StoreData {
   users: User[];
   sessions: Session[];
   orders: Order[];
+  giftCards: GiftCard[];
   /** Live on-hand units per product id (physical stock not yet captured). */
   inventory: Record<string, number>;
 }
