@@ -62,7 +62,33 @@ export interface RefundEntry {
   giftCardCents: number;
   /** Share returned to the payment card; giftCardCents + cardCents = amountCents. */
   cardCents: number;
+  /**
+   * True when the parcel had already shipped at refund time: the refund is
+   * tied to a goods return. False for direct pre-shipment refunds.
+   */
+  returnPath: boolean;
   createdAt: string;
+}
+
+export type FulfillmentStatus = "UNFULFILLED" | "FULFILLING" | "SHIPPED" | "DELIVERED";
+
+export interface FulfillmentEvent {
+  status: FulfillmentStatus;
+  at: string;
+}
+
+/**
+ * Fulfillment axis of an order, independent of the payment status:
+ * UNFULFILLED -> FULFILLING -> SHIPPED -> DELIVERED. Carrier and tracking
+ * number are recorded at shipping; history is the audit trail.
+ */
+export interface Fulfillment {
+  status: FulfillmentStatus;
+  carrier: string | null;
+  trackingNumber: string | null;
+  shippedAt: string | null;
+  deliveredAt: string | null;
+  history: FulfillmentEvent[];
 }
 
 export type ReservationStatus = "ACTIVE" | "CONSUMED" | "EXPIRED";
@@ -140,6 +166,8 @@ export interface Order {
   /** Gift card that funded part of this order, or null. Code is never stored. */
   giftCardId: string | null;
   giftCardLast4: string | null;
+  /** Fulfillment lifecycle (separate axis from the payment status). */
+  fulfillment: Fulfillment;
   createdAt: string;
   updatedAt: string;
 }

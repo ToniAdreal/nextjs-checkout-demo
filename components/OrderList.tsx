@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { FULFILLMENT_STAGES, fulfillmentProgress } from "@/lib/fulfillment";
 import { formatCents } from "@/lib/products";
 import type { Order } from "@/lib/types";
 
@@ -112,6 +113,19 @@ export default function OrderList({ initialOrders }: { initialOrders: Order[] })
                 </p>
               ) : null}
               {order.captureRef ? <p>Capture: {order.captureRef}</p> : null}
+              {(() => {
+                const progress = fulfillmentProgress(order);
+                return (
+                  <p>
+                    Fulfillment: {progress.status} ({progress.step}/{progress.totalSteps}
+                    {FULFILLMENT_STAGES.map((stage, i) => `${i < progress.step ? " ✓" : " ○"} ${stage}`).join("")})
+                    {progress.trackingNumber
+                      ? ` — ${progress.carrier} tracking ${progress.trackingNumber}`
+                      : ""}
+                    {progress.deliveredAt ? ` — delivered ${new Date(progress.deliveredAt).toLocaleString()}` : ""}
+                  </p>
+                );
+              })()}
               {order.refunds.length ? (
                 <>
                   <p>
@@ -126,6 +140,7 @@ export default function OrderList({ initialOrders }: { initialOrders: Order[] })
                         {entry.giftCardCents > 0
                           ? ` (${formatCents(entry.giftCardCents)} back to gift card, ${formatCents(entry.cardCents)} to card)`
                           : ""}
+                        {entry.returnPath ? " (return path: shipped before refund)" : " (direct refund)"}
                         {entry.lines.length
                           ? ` (${entry.lines.map((l) => `${l.quantity} × ${l.productId}`).join(", ")})`
                           : " (no goods returned)"}

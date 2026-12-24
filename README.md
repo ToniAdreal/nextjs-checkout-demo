@@ -11,6 +11,7 @@ A product-shaped full-stack demo built with **Next.js (App Router) + React + Typ
 - **Order history** — signed-in users see their orders; the orders page redirects to `/login` when unauthenticated.
 - **Pricing** — promo codes, region tax, and shipping tiers with a persisted cent-exact total breakdown (see below).
 - **Gift cards / store credit** — prepaid balance ledger with fingerprint-only code storage and a version-guarded redemption split (see below).
+- **Order fulfillment** — a `UNFULFILLED → FULFILLING → SHIPPED → DELIVERED` lifecycle on its own axis, with carrier/tracking capture and refund return-path flagging (see below).
 
 ## Inventory reservations
 
@@ -58,6 +59,16 @@ Worked example: a $20.00 gift card against two mugs ($37.98) splits `giftCardCen
 Honest boundary: this is a demonstration ledger, not card issuance or clearing — no gift-card network, breakage accounting, or escheatment rules are modeled, and the version guard is enforced inside the single-process store update (a multi-instance deployment would use a conditional UPDATE on the version column).
 
 
+## Order fulfillment
+
+Payment status and fulfillment are **separate axes**: an order can be `PARTIALLY_REFUNDED` and `SHIPPED` at the same time, and neither overwrites the other. Fulfillment (`lib/fulfillment.ts`) moves `UNFULFILLED → FULFILLING → SHIPPED → DELIVERED`, exactly one legal step per call (`POST /api/orders/:id/fulfillment`); skip-level jumps, repeats, and backwards moves are rejected as `INVALID_TRANSITION` with the from/to pair named. Fulfillment only starts on a captured order (`PAID` or `PARTIALLY_REFUNDED`, otherwise `ORDER_NOT_PAID`), shipping requires a carrier and a well-formed tracking number (`MISSING_CARRIER` / `MISSING_TRACKING_NUMBER` / `INVALID_TRACKING_NUMBER`), and a fully refunded order can no longer ship (`ORDER_REFUNDED`) — nothing leaves the warehouse — while a parcel already shipped can still be marked delivered after a refund. Every transition appends a timestamped history event; `shippedAt` and `deliveredAt` are recorded, and the orders page shows the stage progress (step of 3), carrier, and tracking number.
+
+**Refund interplay:** each refund ledger entry is flagged `returnPath` at issue time. Refunds issued before shipping are direct refunds (`returnPath: false`); refunds issued once the parcel is `SHIPPED` or `DELIVERED` are return-path refunds (`returnPath: true`), because the goods are with the carrier or customer. The flag is frozen on the entry, so a later shipment never rewrites an earlier direct refund.
+
+Worked example: a paid order of 2 mugs starts `UNFULFILLED` (step 0/3). A $5.00 price-adjustment refund lands as a direct refund. Picking starts (`FULFILLING`, step 1/3), then shipping records carrier `DemoPost` and tracking `DP-123456` (`SHIPPED`, step 2/3). Returning 1 mug now appends a `returnPath: true` entry while the earlier $5.00 entry stays direct. Delivery confirmation lands `DELIVERED` (step 3/3) with the delivery timestamp; trying to jump a fresh order straight from `UNFULFILLED` to `SHIPPED` is refused with `INVALID_TRANSITION { from: "UNFULFILLED", to: "SHIPPED" }`.
+
+Honest boundary: fulfillment state lives in the same single-process JSON store and tracking numbers are recorded, never validated against a real carrier API — there is no carrier integration, label purchase, or delivery webhook.
+
 ## Architecture
 
 ```mermaid
@@ -71,7 +82,7 @@ flowchart LR
   Webhook --> Checkout
 ```
 
-Domain logic lives in framework-free modules under `lib/` (`auth.ts`, `checkout.ts`, `pricing.ts`, `giftCards.ts`, `store.ts`, `cart.ts`), so the security- and money-critical paths are unit-tested without booting Next.js. Route handlers under `app/api/` are thin adapters over those modules.
+Domain logic lives in framework-free modules under `lib/` (`auth.ts`, `checkout.ts`, `fulfillment.ts`, `pricing.ts`, `giftCards.ts`, `store.ts`, `cart.ts`), so the security- and money-critical paths are unit-tested without booting Next.js. Route handlers under `app/api/` are thin adapters over those modules.
 
 ## Run it
 
@@ -96,4 +107,4 @@ Set `PSP_WEBHOOK_SECRET` to change the callback signing secret (a demo default i
 
 ## Tests
 
-`npm test` (75 tests) covers: password hashing and session lifecycle, registration validation, login rate-limit windows, server-side pricing, checkout idempotency, inventory reservations (atomic holds, TTL expiry at the exact instant, capture deduction, refund restock, late-capture rejection, and concurrent races for the last unit), callback signature rejection (tampered body, wrong secret, missing signature), duplicate-callback acknowledgement (including after a partial refund), promotions/tax/shipping pricing (percent and fixed codes, minimum-subtotal and expiry rejection, single-use redemption and expiry freeing the code, tax on the discounted subtotal, shipping tiers and the exact free-shipping threshold, largest-remainder line allocation, refund allocation against the breakdown with shipping kept or returned, and pre-pricing store migration), partial refunds (ledger-derived status, cumulative amount and per-line quantity caps, idempotent replay and key-reuse conflicts, mixed line/amount refunds, remainder settlement, integer-cent conservation, and pre-ledger store migration), refund transition guards, gift cards/store credit (fingerprint-only storage, balance lookup, partial and full-coverage checkout splits, expired/void/unknown refusal, stale-version double-spend guard, idempotent-replay single debit, expired-order release, proportional refund split back to card and payment card, and ledger-sum conservation), JSON persistence round-trips, and storefront rendering/cart interaction via React Testing Library.
+`npm test` (83 tests) covers: password hashing and session lifecycle, registration validation, login rate-limit windows, server-side pricing, checkout idempotency, inventory reservations (atomic holds, TTL expiry at the exact instant, capture deduction, refund restock, late-capture rejection, and concurrent races for the last unit), callback signature rejection (tampered body, wrong secret, missing signature), duplicate-callback acknowledgement (including after a partial refund), promotions/tax/shipping pricing (percent and fixed codes, minimum-subtotal and expiry rejection, single-use redemption and expiry freeing the code, tax on the discounted subtotal, shipping tiers and the exact free-shipping threshold, largest-remainder line allocation, refund allocation against the breakdown with shipping kept or returned, and pre-pricing store migration), partial refunds (ledger-derived status, cumulative amount and per-line quantity caps, idempotent replay and key-reuse conflicts, mixed line/amount refunds, remainder settlement, integer-cent conservation, and pre-ledger store migration), refund transition guards, gift cards/store credit (fingerprint-only storage, balance lookup, partial and full-coverage checkout splits, expired/void/unknown refusal, stale-version double-spend guard, idempotent-replay single debit, expired-order release, proportional refund split back to card and payment card, and ledger-sum conservation), order fulfillment (legal chain with tracking and timestamps, skip-level/repeat/backwards rejection, pre-capture and fully-refunded shipping guards, carrier/tracking validation, direct vs return-path refund flagging, and progress derivation), JSON persistence round-trips, and storefront rendering/cart interaction via React Testing Library.

@@ -37,6 +37,15 @@ export class JsonStore {
           ...o,
           giftCardId: o.giftCardId ?? null,
           giftCardLast4: o.giftCardLast4 ?? null,
+          // Orders written before fulfillment existed start UNFULFILLED.
+          fulfillment: o.fulfillment ?? {
+            status: "UNFULFILLED" as const,
+            carrier: null,
+            trackingNumber: null,
+            shippedAt: null,
+            deliveredAt: null,
+            history: [],
+          },
           // Orders written before pricing breakdowns existed were charged
           // the plain subtotal; synthesize the matching zeroed breakdown.
           pricing: o.pricing
@@ -64,6 +73,7 @@ export class JsonStore {
                     idempotencyKey: `legacy:${o.refundRef}`,
                     giftCardCents: 0,
                     cardCents: o.totalCents,
+                    returnPath: false,
                     createdAt: o.updatedAt,
                   },
                 ]
@@ -72,6 +82,7 @@ export class JsonStore {
             ...r,
             giftCardCents: r.giftCardCents ?? 0,
             cardCents: r.cardCents ?? r.amountCents - (r.giftCardCents ?? 0),
+            returnPath: r.returnPath ?? false,
           })),
         })),
         giftCards: parsed.giftCards ?? [],

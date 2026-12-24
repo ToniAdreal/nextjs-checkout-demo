@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { initialFulfillment, refundRequiresReturn } from "./fulfillment";
 import { creditGiftCard, debitGiftCard, spendableGiftCard, type GiftCardError } from "./giftCards";
 import { DEFAULT_PRICING, priceOrder, unpricedBreakdown, type PricingConfig } from "./pricing";
 import { PRODUCTS, findProduct } from "./products";
@@ -269,6 +270,7 @@ export function createCheckout(
       reservation: { status: "ACTIVE", expiresAt: new Date(now.getTime() + ttlMs).toISOString() },
       giftCardId,
       giftCardLast4,
+      fulfillment: initialFulfillment(),
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
     };
@@ -497,6 +499,10 @@ function appendRefund(
     amountCents,
     giftCardCents,
     cardCents: amountCents - giftCardCents,
+    // Shipped/delivered parcels refund through the return path; anything
+    // not yet shipped is a direct refund. Derived at issue time and frozen
+    // on the entry, so later fulfillment moves never rewrite history.
+    returnPath: refundRequiresReturn(order),
     reason,
     refundRef: `re_${randomBytes(8).toString("hex")}`,
     idempotencyKey,
