@@ -2,11 +2,14 @@
 
 import { useEffect, useState } from "react";
 import { addToCart, cartCount, setQuantity } from "@/lib/cart";
+import { searchCatalog } from "@/lib/catalogSearch";
 import { DEFAULT_PRICING, priceOrder } from "@/lib/pricing";
 import { PRODUCTS, formatCents } from "@/lib/products";
 import type { CartItem, Order } from "@/lib/types";
 
 const CART_KEY = "cartline-cart";
+/** Small page so cursor pagination is visible against the demo catalog. */
+const CATALOG_PAGE_SIZE = 3;
 
 export default function Storefront() {
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -19,6 +22,13 @@ export default function Storefront() {
   const [giftCardCode, setGiftCardCode] = useState("");
   const [giftCard, setGiftCard] = useState<{ balanceCents: number; status: string; version: number; last4: string } | null>(null);
   const [giftCardMessage, setGiftCardMessage] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
+  const [selectedBuckets, setSelectedBuckets] = useState<string[]>([]);
+  // Cursors that led to the current page; the last one minted this page.
+  // Changing the query or facets resets to the first page (a cursor from
+  // another query would be CURSOR_STALE server-side).
+  const [cursorStack, setCursorStack] = useState<string[]>([]);
 
   useEffect(() => {
     try {
@@ -59,6 +69,20 @@ export default function Storefront() {
   const preview = previewLines.length
     ? priceOrder(previewLines, DEFAULT_PRICING, { promoCode: promoCode || undefined, region }, new Date())
     : null;
+
+  const catalog = searchCatalog(PRODUCTS, {
+    q: searchQuery,
+    categories: selectedCategories,
+    priceBuckets: selectedBuckets,
+    pageSize: CATALOG_PAGE_SIZE,
+    cursor: cursorStack[cursorStack.length - 1],
+  });
+  const catalogResult = catalog.ok ? catalog.result : null;
+
+  function toggleFacet(selected: string[], value: string, apply: (next: string[]) => void) {
+    apply(selected.includes(value) ? selected.filter((v) => v !== value) : [...selected, value]);
+    setCursorStack([]);
+  }
 
   async function checkout() {
     setMessage("");
@@ -146,8 +170,59 @@ export default function Storefront() {
       </header>
 
       <h1>Products</h1>
+      <section aria-label="Catalog search">
+        <p>
+          <label>
+            Search products{" "}
+            <input
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setCursorStack([]);
+              }}
+              placeholder="notebook, mug, vinyl…"
+            />
+          </label>
+        </p>
+        {catalogResult ? (
+          <>
+            <p>
+              Category:{" "}
+              {catalogResult.facets.categories.map((facet) => (
+                <label key={facet.value}>
+                  <input
+                    type="checkbox"
+                    checked={facet.selected}
+                    onChange={() => toggleFacet(selectedCategories, facet.value, setSelectedCategories)}
+                  />{" "}
+                  {facet.label} ({facet.count}){" "}
+                </label>
+              ))}
+            </p>
+            <p>
+              Price:{" "}
+              {catalogResult.facets.priceBuckets.map((facet) => (
+                <label key={facet.value}>
+                  <input
+                    type="checkbox"
+                    checked={facet.selected}
+                    onChange={() => toggleFacet(selectedBuckets, facet.value, setSelectedBuckets)}
+                  />{" "}
+                  {facet.label} ({facet.count}){" "}
+                </label>
+              ))}
+            </p>
+            <p role="status">
+              Showing {catalogResult.items.length} of {catalogResult.total} products
+            </p>
+          </>
+        ) : (
+          <p role="alert">Search unavailable: {catalog.ok ? "" : catalog.error}</p>
+        )}
+      </section>
       <section className="grid" aria-label="Products">
-        {PRODUCTS.map((product) => (
+        {catalogResult && catalogResult.items.length === 0 ? <p>No products match your search.</p> : null}
+        {(catalogResult?.items ?? []).map((product) => (
           <article key={product.id} className="card">
             <h2>{product.name}</h2>
             <p>{product.description}</p>
@@ -163,6 +238,25 @@ export default function Storefront() {
           </article>
         ))}
       </section>
+      <p>
+        <button
+          type="button"
+          disabled={cursorStack.length === 0}
+          onClick={() => setCursorStack((stack) => stack.slice(0, -1))}
+        >
+          Previous page
+        </button>{" "}
+        <button
+          type="button"
+          disabled={!catalogResult?.nextCursor}
+          onClick={() => {
+            const next = catalogResult?.nextCursor;
+            if (next) setCursorStack((stack) => [...stack, next]);
+          }}
+        >
+          Next page
+        </button>
+      </p>
 
       <section aria-label="Cart">
         <h2>Cart ({cartCount(cart)})</h2>

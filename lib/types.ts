@@ -17,6 +17,8 @@ export interface Product {
   id: string;
   name: string;
   description: string;
+  /** Catalog category, used by search facets. */
+  category: string;
   /** Integer minor units (cents) to avoid float drift in money math. */
   priceCents: number;
   /** Seed on-hand inventory for a fresh store; live levels live in StoreData. */

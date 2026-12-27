@@ -12,6 +12,7 @@ A product-shaped full-stack demo built with **Next.js (App Router) + React + Typ
 - **Pricing** — promo codes, region tax, and shipping tiers with a persisted cent-exact total breakdown (see below).
 - **Gift cards / store credit** — prepaid balance ledger with fingerprint-only code storage and a version-guarded redemption split (see below).
 - **Order fulfillment** — a `UNFULFILLED → FULFILLING → SHIPPED → DELIVERED` lifecycle on its own axis, with carrier/tracking capture and refund return-path flagging (see below).
+- **Catalog search** — normalized token search with category/price facets and stable cursor pagination, shared by the storefront and `GET /api/products` (see below).
 
 ## Inventory reservations
 
@@ -69,6 +70,18 @@ Worked example: a paid order of 2 mugs starts `UNFULFILLED` (step 0/3). A $5.00 
 
 Honest boundary: fulfillment state lives in the same single-process JSON store and tracking numbers are recorded, never validated against a real carrier API — there is no carrier integration, label purchase, or delivery webhook.
 
+## Catalog search, facets, and cursor pagination
+
+The catalog is searchable (`lib/catalogSearch.ts`, used by both the storefront and `GET /api/products?q=&category=&priceBucket=&pageSize=&cursor=`). Text is normalized before matching — lowercased, diacritics stripped, split on punctuation — and every query token must match (AND semantics), exactly or as a prefix. Relevance is pinned: per token, name exact (10) beats name prefix (6) beats description exact (3) beats description prefix (1); results sort by score descending, then name, then product id, so the order is total even for equal scores and equal names.
+
+**Facets** follow standard faceted-search semantics: category counts are computed over the query plus the price filter but not the category selection itself (and vice versa for the fixed price buckets — under $10, $10–$25, $25–$100, $100 and up), so selecting a category never collapses the other category counts to zero. Products carry a `category` (`stationery`, `kitchen`, `bags`) for this.
+
+**Pagination is cursor-based**, not offset-based. The opaque `nextCursor` encodes the sort key (score, name, id) of the last row served plus fingerprints of the catalog and of the query/filter set, sealed with a checksum; it is absent on the last page, and `pageSize` is clamped to 1–50 (default 12). A malformed or tampered cursor is a named `INVALID_CURSOR` (HTTP 400); a cursor minted before the catalog changed, or for a different query, is `CURSOR_STALE` instead of silently paging the wrong set; an unrecognized bucket is `UNKNOWN_PRICE_BUCKET`. The storefront wires the same logic to a search box, facet checkboxes with live counts, and Previous/Next paging (changing the query or facets resets to the first page); search responses still carry live availability per product.
+
+Worked example: `GET /api/products?q=mug` returns only the Enamel Mug, with the `kitchen` facet counting 1. Paging the whole catalog at `pageSize=2` returns Day Backpack + Enamel Mug with a `nextCursor`; following it returns Field Notebook + Sticker Pack with no `nextCursor` — four products, no repeats, no gaps. Replaying that cursor after a price change returns `400 CURSOR_STALE`.
+
+Honest boundary: this is a linear scan over the in-memory catalog, not a search engine — no inverted index, stemming, synonyms, or typo tolerance beyond prefix matching, and the cursor checksum is an integrity check, not a cryptographic MAC.
+
 ## Architecture
 
 ```mermaid
@@ -82,7 +95,7 @@ flowchart LR
   Webhook --> Checkout
 ```
 
-Domain logic lives in framework-free modules under `lib/` (`auth.ts`, `checkout.ts`, `fulfillment.ts`, `pricing.ts`, `giftCards.ts`, `store.ts`, `cart.ts`), so the security- and money-critical paths are unit-tested without booting Next.js. Route handlers under `app/api/` are thin adapters over those modules.
+Domain logic lives in framework-free modules under `lib/` (`auth.ts`, `checkout.ts`, `fulfillment.ts`, `pricing.ts`, `giftCards.ts`, `catalogSearch.ts`, `store.ts`, `cart.ts`), so the security- and money-critical paths are unit-tested without booting Next.js. Route handlers under `app/api/` are thin adapters over those modules.
 
 ## Run it
 
@@ -107,4 +120,4 @@ Set `PSP_WEBHOOK_SECRET` to change the callback signing secret (a demo default i
 
 ## Tests
 
-`npm test` (83 tests) covers: password hashing and session lifecycle, registration validation, login rate-limit windows, server-side pricing, checkout idempotency, inventory reservations (atomic holds, TTL expiry at the exact instant, capture deduction, refund restock, late-capture rejection, and concurrent races for the last unit), callback signature rejection (tampered body, wrong secret, missing signature), duplicate-callback acknowledgement (including after a partial refund), promotions/tax/shipping pricing (percent and fixed codes, minimum-subtotal and expiry rejection, single-use redemption and expiry freeing the code, tax on the discounted subtotal, shipping tiers and the exact free-shipping threshold, largest-remainder line allocation, refund allocation against the breakdown with shipping kept or returned, and pre-pricing store migration), partial refunds (ledger-derived status, cumulative amount and per-line quantity caps, idempotent replay and key-reuse conflicts, mixed line/amount refunds, remainder settlement, integer-cent conservation, and pre-ledger store migration), refund transition guards, gift cards/store credit (fingerprint-only storage, balance lookup, partial and full-coverage checkout splits, expired/void/unknown refusal, stale-version double-spend guard, idempotent-replay single debit, expired-order release, proportional refund split back to card and payment card, and ledger-sum conservation), order fulfillment (legal chain with tracking and timestamps, skip-level/repeat/backwards rejection, pre-capture and fully-refunded shipping guards, carrier/tracking validation, direct vs return-path refund flagging, and progress derivation), JSON persistence round-trips, and storefront rendering/cart interaction via React Testing Library.
+`npm test` (96 tests) covers: password hashing and session lifecycle, registration validation, login rate-limit windows, server-side pricing, checkout idempotency, inventory reservations (atomic holds, TTL expiry at the exact instant, capture deduction, refund restock, late-capture rejection, and concurrent races for the last unit), callback signature rejection (tampered body, wrong secret, missing signature), duplicate-callback acknowledgement (including after a partial refund), promotions/tax/shipping pricing (percent and fixed codes, minimum-subtotal and expiry rejection, single-use redemption and expiry freeing the code, tax on the discounted subtotal, shipping tiers and the exact free-shipping threshold, largest-remainder line allocation, refund allocation against the breakdown with shipping kept or returned, and pre-pricing store migration), partial refunds (ledger-derived status, cumulative amount and per-line quantity caps, idempotent replay and key-reuse conflicts, mixed line/amount refunds, remainder settlement, integer-cent conservation, and pre-ledger store migration), refund transition guards, gift cards/store credit (fingerprint-only storage, balance lookup, partial and full-coverage checkout splits, expired/void/unknown refusal, stale-version double-spend guard, idempotent-replay single debit, expired-order release, proportional refund split back to card and payment card, and ledger-sum conservation), catalog search (tokenization and diacritic stripping, prefix matching with AND semantics, pinned name-over-description relevance, facet counts computed against the other facet, cursor traversal with no repeats or gaps under equal names, tampered-cursor rejection, stale-cursor naming on catalog/query change, page-size clamping, and the `/api/products` search surface), order fulfillment (legal chain with tracking and timestamps, skip-level/repeat/backwards rejection, pre-capture and fully-refunded shipping guards, carrier/tracking validation, direct vs return-path refund flagging, and progress derivation), JSON persistence round-trips, and storefront rendering/cart interaction via React Testing Library.

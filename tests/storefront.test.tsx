@@ -39,6 +39,32 @@ describe("Storefront", () => {
     expect(screen.getByRole("button", { name: "Check out" })).toBeInTheDocument();
   });
 
+  it("searches, filters by facet, and pages the catalog with cursors", async () => {
+    const user = userEvent.setup();
+    render(<Storefront />);
+    // First cursor page (3 of 4, name order); the sticker pack is page two.
+    expect(screen.getByText(/Showing 3 of 4 products/)).toBeInTheDocument();
+    expect(screen.queryByText("Sticker Pack")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Next page" }));
+    expect(screen.getByText("Sticker Pack")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Previous page" }));
+    expect(screen.getByText("Enamel Mug")).toBeInTheDocument();
+
+    // Prefix search narrows to the mug and resets pagination.
+    await user.type(screen.getByLabelText(/Search products/), "mug");
+    expect(screen.getByText(/Showing 1 of 1 products/)).toBeInTheDocument();
+    expect(screen.queryByText("Day Backpack")).not.toBeInTheDocument();
+    await user.clear(screen.getByLabelText(/Search products/));
+
+    // Category facet: stationery is the notebook plus the sticker pack.
+    await user.click(screen.getByLabelText(/stationery \(2\)/));
+    expect(screen.getByText(/Showing 2 of 2 products/)).toBeInTheDocument();
+    expect(screen.getByText("Field Notebook")).toBeInTheDocument();
+    expect(screen.getByText("Sticker Pack")).toBeInTheDocument();
+    expect(screen.queryByText("Enamel Mug")).not.toBeInTheDocument();
+  });
+
   it("shows login/register links when signed out", async () => {
     render(<Storefront />);
     expect(screen.getByRole("link", { name: "Log in" })).toBeInTheDocument();
