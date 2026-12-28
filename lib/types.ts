@@ -23,6 +23,21 @@ export interface Product {
   priceCents: number;
   /** Seed on-hand inventory for a fresh store; live levels live in StoreData. */
   stock: number;
+  /** Discontinued products stay in saved wishlists but cannot be bought. */
+  discontinued?: boolean;
+}
+
+/**
+ * One saved wishlist item. The price is snapshotted at save time (integer
+ * cents) so a later catalog price can be compared against what the shopper
+ * saw when they saved it; that comparison drives the price-drop flag.
+ */
+export interface WishlistEntry {
+  productId: string;
+  /** Catalog price when the item was saved, integer cents. */
+  priceAtSaveCents: number;
+  /** ISO timestamp of the save; merge conflicts keep the earlier entry. */
+  savedAt: string;
 }
 
 export interface CartItem {
@@ -213,4 +228,6 @@ export interface StoreData {
   giftCards: GiftCard[];
   /** Live on-hand units per product id (physical stock not yet captured). */
   inventory: Record<string, number>;
+  /** Wishlist entries keyed by owner id (`guest_…` anonymous or `usr_…` account). */
+  wishlists: Record<string, WishlistEntry[]>;
 }

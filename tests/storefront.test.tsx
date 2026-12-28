@@ -65,6 +65,62 @@ describe("Storefront", () => {
     expect(screen.queryByText("Enamel Mug")).not.toBeInTheDocument();
   });
 
+  it("saves to the wishlist, shows the price-drop badge, and moves to cart", async () => {
+    const user = userEvent.setup();
+    let saved = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const path = String(url);
+        if (path.startsWith("/api/wishlist/move-to-cart")) {
+          saved = false;
+          return new Response(
+            JSON.stringify({ ok: true, cart: [{ productId: "sku-mug", quantity: 1 }] }),
+            { status: 200 },
+          );
+        }
+        if (path === "/api/wishlist" && init?.method === "POST") {
+          saved = true;
+          return new Response(JSON.stringify({ ok: true, outcome: "added" }), { status: 201 });
+        }
+        if (path.startsWith("/api/wishlist")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              items: saved
+                ? [
+                    {
+                      productId: "sku-mug",
+                      name: "Enamel Mug",
+                      savedAt: "2026-12-01T10:00:00.000Z",
+                      priceAtSaveCents: 1899,
+                      currentPriceCents: 1519,
+                      status: "price_dropped",
+                      unavailableReason: null,
+                      priceDropped: true,
+                      dropCents: 380,
+                      dropPercent: 20.0,
+                    },
+                  ]
+                : [],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ ok: false }), { status: 401 });
+      }),
+    );
+    render(<Storefront />);
+    expect(await screen.findByText(/Your wishlist is empty/)).toBeInTheDocument();
+    const saveButtons = screen.getAllByRole("button", { name: "Save to wishlist" });
+    await user.click(saveButtons[1]); // Enamel Mug
+    expect(await screen.findByText(/Price dropped to \$15\.19/)).toBeInTheDocument();
+    expect(screen.getByText(/20\.0% off/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Move to cart" }));
+    await waitFor(() => expect(screen.getByText(/Cart \(1\)/)).toBeInTheDocument());
+    expect(await screen.findByText(/Your wishlist is empty/)).toBeInTheDocument();
+  });
+
   it("shows login/register links when signed out", async () => {
     render(<Storefront />);
     expect(screen.getByRole("link", { name: "Log in" })).toBeInTheDocument();

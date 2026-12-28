@@ -6,8 +6,10 @@ import { searchCatalog } from "@/lib/catalogSearch";
 import { DEFAULT_PRICING, priceOrder } from "@/lib/pricing";
 import { PRODUCTS, formatCents } from "@/lib/products";
 import type { CartItem, Order } from "@/lib/types";
+import type { WishlistItemView } from "@/lib/wishlist";
 
 const CART_KEY = "cartline-cart";
+const GUEST_KEY = "cartline-guest-id";
 /** Small page so cursor pagination is visible against the demo catalog. */
 const CATALOG_PAGE_SIZE = 3;
 
@@ -29,6 +31,9 @@ export default function Storefront() {
   // Changing the query or facets resets to the first page (a cursor from
   // another query would be CURSOR_STALE server-side).
   const [cursorStack, setCursorStack] = useState<string[]>([]);
+  const [guestId, setGuestId] = useState<string>("");
+  const [wishlist, setWishlist] = useState<WishlistItemView[]>([]);
+  const [wishlistMessage, setWishlistMessage] = useState<string>("");
 
   useEffect(() => {
     try {
@@ -48,9 +53,37 @@ export default function Storefront() {
         setAvailability(next);
       })
       .catch(() => undefined);
+    // Anonymous shoppers get a stable guest id; their wishlist lives
+    // server-side under it and merges into the account on login.
+    let guest = "";
+    try {
+      guest = localStorage.getItem(GUEST_KEY) ?? "";
+      if (!guest) {
+        guest = `guest_${Math.random().toString(36).slice(2, 12)}`;
+        localStorage.setItem(GUEST_KEY, guest);
+      }
+    } catch {
+      guest = `guest_${Math.random().toString(36).slice(2, 12)}`;
+    }
+    setGuestId(guest);
     fetch("/api/auth/me")
       .then((r) => (r.ok ? r.json() : null))
-      .then((data) => setEmail(data?.user?.email ?? null))
+      .then(async (data) => {
+        const signedIn = data?.user?.email ?? null;
+        setEmail(signedIn);
+        if (signedIn) {
+          // Fold anything saved as a guest into the account list, then
+          // show the merged account wishlist.
+          await fetch("/api/wishlist/merge", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ guestId: guest }),
+          }).catch(() => undefined);
+        }
+        const res = await fetch(`/api/wishlist?guestId=${encodeURIComponent(guest)}`).catch(() => null);
+        const list = res?.ok ? await res.json().catch(() => null) : null;
+        if (list?.items) setWishlist(list.items as WishlistItemView[]);
+      })
       .catch(() => setEmail(null));
   }, []);
 
@@ -82,6 +115,56 @@ export default function Storefront() {
   function toggleFacet(selected: string[], value: string, apply: (next: string[]) => void) {
     apply(selected.includes(value) ? selected.filter((v) => v !== value) : [...selected, value]);
     setCursorStack([]);
+  }
+
+  async function refreshWishlist() {
+    const res = await fetch(`/api/wishlist?guestId=${encodeURIComponent(guestId)}`).catch(() => null);
+    const data = res?.ok ? await res.json().catch(() => null) : null;
+    if (data?.items) setWishlist(data.items as WishlistItemView[]);
+  }
+
+  async function saveToWishlist(productId: string) {
+    setWishlistMessage("");
+    const res = await fetch("/api/wishlist", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ productId, guestId }),
+    }).catch(() => null);
+    const data = res ? await res.json().catch(() => null) : null;
+    if (!res?.ok) {
+      setWishlistMessage(`Could not save to wishlist: ${data?.error ?? res?.status ?? "network"}`);
+      return;
+    }
+    setWishlistMessage(data.outcome === "already_saved" ? "Already in your wishlist." : "Saved to your wishlist.");
+    await refreshWishlist();
+  }
+
+  async function moveToCart(productId: string) {
+    setWishlistMessage("");
+    const res = await fetch("/api/wishlist/move-to-cart", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ productId, cart, guestId }),
+    }).catch(() => null);
+    const data = res ? await res.json().catch(() => null) : null;
+    if (!res?.ok) {
+      setWishlistMessage(
+        data?.error === "OUT_OF_STOCK"
+          ? "That item is out of stock right now — it stays in your wishlist."
+          : `Could not move to cart: ${data?.error ?? res?.status ?? "network"}`,
+      );
+      return;
+    }
+    setCart(data.cart as CartItem[]);
+    await refreshWishlist();
+  }
+
+  async function removeFromWishlist(productId: string) {
+    await fetch(
+      `/api/wishlist?productId=${encodeURIComponent(productId)}&guestId=${encodeURIComponent(guestId)}`,
+      { method: "DELETE" },
+    ).catch(() => undefined);
+    await refreshWishlist();
   }
 
   async function checkout() {
@@ -234,6 +317,9 @@ export default function Storefront() {
               onClick={() => setCart((c) => addToCart(c, product.id))}
             >
               Add to cart
+            </button>{" "}
+            <button type="button" onClick={() => saveToWishlist(product.id)}>
+              Save to wishlist
             </button>
           </article>
         ))}
@@ -257,6 +343,45 @@ export default function Storefront() {
           Next page
         </button>
       </p>
+
+      <section aria-label="Wishlist">
+        <h2>Wishlist ({wishlist.length})</h2>
+        {wishlist.length === 0 ? (
+          <p>Your wishlist is empty. Save a product and we will flag it here if its price drops.</p>
+        ) : (
+          <ul>
+            {wishlist.map((item) => (
+              <li key={item.productId}>
+                {item.name ?? item.productId} — saved at {formatCents(item.priceAtSaveCents)}
+                {item.status === "price_dropped" && item.currentPriceCents !== null ? (
+                  <>
+                    {" "}
+                    <span role="status">
+                      Price dropped to {formatCents(item.currentPriceCents)} (−{formatCents(item.dropCents)},{" "}
+                      {item.dropPercent.toFixed(1)}% off)
+                    </span>
+                  </>
+                ) : item.status === "unavailable" ? (
+                  <> — no longer available</>
+                ) : item.currentPriceCents !== null ? (
+                  <> — now {formatCents(item.currentPriceCents)}</>
+                ) : null}{" "}
+                <button
+                  type="button"
+                  disabled={item.status === "unavailable"}
+                  onClick={() => moveToCart(item.productId)}
+                >
+                  Move to cart
+                </button>{" "}
+                <button type="button" onClick={() => removeFromWishlist(item.productId)}>
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {wishlistMessage ? <p role="status">{wishlistMessage}</p> : null}
+      </section>
 
       <section aria-label="Cart">
         <h2>Cart ({cartCount(cart)})</h2>
