@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { FULFILLMENT_STAGES, fulfillmentProgress } from "@/lib/fulfillment";
 import { formatCents } from "@/lib/products";
-import type { Order } from "@/lib/types";
+import type { Order, ReturnRequest } from "@/lib/types";
 
 function refundedCents(order: Order): number {
   return order.refunds.reduce((sum, r) => sum + r.amountCents, 0);
@@ -19,8 +19,17 @@ function refundedQuantity(order: Order, productId: string): number {
   return total;
 }
 
-export default function OrderList({ initialOrders }: { initialOrders: Order[] }) {
+const ACTIVE_RETURN_STATUSES = ["REQUESTED", "APPROVED", "IN_TRANSIT", "INSPECTED"];
+
+export default function OrderList({
+  initialOrders,
+  initialReturns = [],
+}: {
+  initialOrders: Order[];
+  initialReturns?: ReturnRequest[];
+}) {
   const [orders, setOrders] = useState(initialOrders);
+  const [returns, setReturns] = useState(initialReturns);
   const [error, setError] = useState("");
 
   async function postRefund(orderId: string, body?: unknown) {
@@ -36,6 +45,38 @@ export default function OrderList({ initialOrders }: { initialOrders: Order[] })
       return;
     }
     setOrders((list) => list.map((o) => (o.id === orderId ? (data.order as Order) : o)));
+  }
+
+  async function requestReturn(order: Order, productId: string) {
+    setError("");
+    const res = await fetch(`/api/orders/${order.id}/returns`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        lines: [{ productId, quantity: 1 }],
+        reasonCode: "CHANGED_MIND",
+        idempotencyKey: crypto.randomUUID(),
+      }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      setError(data?.error ?? `Return request failed (${res.status})`);
+      return;
+    }
+    setReturns((list) => [data.returnRequest as ReturnRequest, ...list]);
+  }
+
+  function returnableQuantity(order: Order, productId: string): number {
+    const line = order.lines.find((l) => l.productId === productId);
+    if (!line) return 0;
+    let claimed = 0;
+    for (const rma of returns) {
+      if (rma.orderId !== order.id || !ACTIVE_RETURN_STATUSES.includes(rma.status)) continue;
+      for (const rmaLine of rma.lines) {
+        if (rmaLine.productId === productId) claimed += rmaLine.quantity;
+      }
+    }
+    return line.quantity - refundedQuantity(order, productId) - claimed;
   }
 
   function refundOne(order: Order, productId: string) {
@@ -72,6 +113,15 @@ export default function OrderList({ initialOrders }: { initialOrders: Order[] })
                           {" "}
                           <button type="button" onClick={() => refundOne(order, line.productId)}>
                             Refund 1 × {line.name}
+                          </button>
+                        </>
+                      ) : null}
+                      {order.fulfillment?.status === "DELIVERED" &&
+                      returnableQuantity(order, line.productId) > 0 ? (
+                        <>
+                          {" "}
+                          <button type="button" onClick={() => requestReturn(order, line.productId)}>
+                            Return 1 × {line.name}
                           </button>
                         </>
                       ) : null}
@@ -148,6 +198,20 @@ export default function OrderList({ initialOrders }: { initialOrders: Order[] })
                     ))}
                   </ul>
                 </>
+              ) : null}
+              {returns.filter((r) => r.orderId === order.id).length ? (
+                <ul aria-label="Returns">
+                  {returns
+                    .filter((r) => r.orderId === order.id)
+                    .map((rma) => (
+                      <li key={rma.id}>
+                        Return {rma.id} — {rma.status} —{" "}
+                        {rma.lines.map((l) => `${l.quantity} × ${l.productId}`).join(", ")} — {rma.reasonCode}
+                        {rma.inspection ? ` — inspection: ${rma.inspection.outcome}` : ""}
+                        {rma.trackingNumber ? ` — return tracking ${rma.trackingNumber}` : ""}
+                      </li>
+                    ))}
+                </ul>
               ) : null}
               {canRefund ? (
                 <button type="button" onClick={() => postRefund(order.id)}>

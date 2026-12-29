@@ -429,7 +429,18 @@ export interface RefundRequestLine {
  * with no goods returned, e.g. a price adjustment). Exactly one form.
  */
 export type RefundInput =
-  | { kind: "lines"; lines: readonly RefundRequestLine[]; reason: RefundReason; idempotencyKey: string }
+  | {
+      kind: "lines";
+      lines: readonly RefundRequestLine[];
+      reason: RefundReason;
+      idempotencyKey: string;
+      /**
+       * Whether returned units go back on the shelf (default true). An
+       * inspected-and-scrapped RMA settles with `restock: false`: the
+       * ledger still counts the units as returned, inventory does not move.
+       */
+      restock?: boolean;
+    }
   | { kind: "amount"; amountCents: number; reason: RefundReason; idempotencyKey: string };
 
 export type RefundResult =
@@ -454,7 +465,7 @@ function refundFingerprint(input: RefundInput): string {
     merged.set(line.productId, (merged.get(line.productId) ?? 0) + line.quantity);
   }
   const lines = [...merged.entries()].sort(([a], [b]) => a.localeCompare(b));
-  return `lines:${lines.map(([id, qty]) => `${id}x${qty}`).join(",")}:${input.reason}`;
+  return `lines:${lines.map(([id, qty]) => `${id}x${qty}`).join(",")}:${input.reason}:${input.restock === false ? "scrap" : "restock"}`;
 }
 
 function entryFingerprint(entry: RefundEntry): string {
@@ -462,7 +473,8 @@ function entryFingerprint(entry: RefundEntry): string {
   const lines = entry.lines
     .map((l) => [l.productId, l.quantity] as const)
     .sort(([a], [b]) => a.localeCompare(b));
-  return `lines:${lines.map(([id, qty]) => `${id}x${qty}`).join(",")}:${entry.reason}`;
+  const scrapped = entry.lines.every((l) => (l.restockedQuantity ?? l.quantity) === 0);
+  return `lines:${lines.map(([id, qty]) => `${id}x${qty}`).join(",")}:${entry.reason}:${scrapped ? "scrap" : "restock"}`;
 }
 
 /**
@@ -518,8 +530,9 @@ function appendRefund(
   order.status = refundedCents(order) >= refundableCapCents(order) ? "REFUNDED" : "PARTIALLY_REFUNDED";
   if (order.reservation?.status === "CONSUMED") {
     for (const line of lines) {
-      if (line.quantity > 0) {
-        data.inventory[line.productId] = (data.inventory[line.productId] ?? 0) + line.quantity;
+      const restocked = line.restockedQuantity ?? line.quantity;
+      if (restocked > 0) {
+        data.inventory[line.productId] = (data.inventory[line.productId] ?? 0) + restocked;
       }
     }
   }
@@ -604,7 +617,14 @@ export function createRefund(
         const lineAmount =
           lineReturnedValueCents(order, productId, alreadyReturned + quantity) -
           lineReturnedValueCents(order, productId, alreadyReturned);
-        lines.push({ productId, quantity, amountCents: lineAmount });
+        // restockedQuantity is only recorded when it differs from quantity
+        // (scrapped units), keeping ordinary ledger lines in their old shape.
+        lines.push({
+          productId,
+          quantity,
+          amountCents: lineAmount,
+          ...(input.restock === false ? { restockedQuantity: 0 } : {}),
+        });
         amountCents += lineAmount;
       }
     }

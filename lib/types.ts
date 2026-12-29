@@ -57,6 +57,12 @@ export interface RefundLine {
   quantity: number;
   /** Integer cents attributed to this line; lines of an entry sum to its amount. */
   amountCents: number;
+  /**
+   * Units that went back on the shelf. Defaults to `quantity`; an inspected
+   * return that is scrapped records 0 here while `quantity` still counts
+   * the unit as returned for quantity caps and money reconciliation.
+   */
+  restockedQuantity?: number;
 }
 
 /**
@@ -221,6 +227,60 @@ export interface GiftCard {
   ledger: GiftCardLedgerEntry[];
 }
 
+export type ReturnStatus =
+  | "REQUESTED"
+  | "APPROVED"
+  | "REJECTED"
+  | "IN_TRANSIT"
+  | "INSPECTED"
+  | "REFUNDED"
+  | "SCRAPPED";
+
+/** Why the customer is sending goods back; recorded on the RMA request. */
+export type ReturnReasonCode = "CHANGED_MIND" | "WRONG_SIZE" | "DEFECTIVE" | "DAMAGED_IN_TRANSIT" | "OTHER";
+
+export interface ReturnLine {
+  productId: string;
+  quantity: number;
+}
+
+export interface ReturnHistoryEvent {
+  status: ReturnStatus;
+  at: string;
+}
+
+/**
+ * One returns (RMA) request against a delivered order:
+ * REQUESTED -> APPROVED/REJECTED -> IN_TRANSIT -> INSPECTED ->
+ * REFUNDED (inspection passed, units restock) or SCRAPPED (inspection
+ * failed, refund still issued, units never restock). Settlement appends
+ * to the order's refund ledger under a deterministic idempotency key
+ * derived from this RMA's id, so settling twice refunds once.
+ */
+export interface ReturnRequest {
+  id: string;
+  orderId: string;
+  userId: string;
+  lines: ReturnLine[];
+  reasonCode: ReturnReasonCode;
+  status: ReturnStatus;
+  /** Client-supplied key: replaying it returns this RMA, never a duplicate. */
+  idempotencyKey: string;
+  /** Delivered-at plus the return window; requests after this are refused. */
+  windowEndsAt: string;
+  carrier: string | null;
+  trackingNumber: string | null;
+  /** Inspection verdict recorded at INSPECTED; decides restock vs scrap. */
+  inspection: { outcome: "RESTOCK" | "SCRAP"; note: string | null; at: string } | null;
+  /** Operator note on approval/rejection, when given. */
+  decisionNote: string | null;
+  /** Refund ledger entry id issued at settlement, or null before it. */
+  refundId: string | null;
+  history: ReturnHistoryEvent[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface StoreData {
   users: User[];
   sessions: Session[];
@@ -230,4 +290,6 @@ export interface StoreData {
   inventory: Record<string, number>;
   /** Wishlist entries keyed by owner id (`guest_…` anonymous or `usr_…` account). */
   wishlists: Record<string, WishlistEntry[]>;
+  /** Returns (RMA) requests across all orders, in creation order. */
+  returns: ReturnRequest[];
 }
