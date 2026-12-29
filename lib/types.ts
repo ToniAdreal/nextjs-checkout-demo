@@ -281,6 +281,59 @@ export interface ReturnRequest {
   updatedAt: string;
 }
 
+export type LoyaltyTier = "bronze" | "silver" | "gold";
+
+/**
+ * One grant of loyalty points. Points are spent FIFO by expiry (earliest
+ * `expiresAt` first), so each grant keeps its own remaining balance and
+ * expiry instead of collapsing into a single number. At or after
+ * `expiresAt` the remaining points are expired and unspendable.
+ */
+export interface LoyaltyLot {
+  id: string;
+  /** Order that earned these points, or null for a manual grant. */
+  sourceOrderId: string | null;
+  pointsGranted: number;
+  pointsRemaining: number;
+  earnedAt: string;
+  expiresAt: string;
+}
+
+export interface LoyaltyAllocation {
+  lotId: string;
+  points: number;
+}
+
+/**
+ * One entry in a loyalty account's ledger. `points` is signed (earn
+ * positive, redeem/expire/clawback negative) and entries sum to the
+ * available balance; `allocations` records exactly which lots a debit
+ * consumed, so a redemption can be audited lot by lot.
+ */
+export interface LoyaltyLedgerEntry {
+  id: string;
+  kind: "EARN" | "REDEEM" | "EXPIRE" | "CLAWBACK";
+  points: number;
+  balanceAfter: number;
+  orderId: string | null;
+  /** Client/operator key: replaying it returns this entry, never a double-apply. */
+  idempotencyKey: string;
+  /** Canonical request shape the key was first used with; reuse with a different shape conflicts. */
+  requestFingerprint: string;
+  allocations: LoyaltyAllocation[];
+  /** Redeem only: discount value of the points, integer cents (1 point = 1 cent). */
+  discountCents: number;
+  /** Clawback only: points that could not be taken back because they were already spent/expired. */
+  shortfallPoints: number;
+  createdAt: string;
+}
+
+export interface LoyaltyAccount {
+  userId: string;
+  lots: LoyaltyLot[];
+  ledger: LoyaltyLedgerEntry[];
+}
+
 export interface StoreData {
   users: User[];
   sessions: Session[];
@@ -292,4 +345,6 @@ export interface StoreData {
   wishlists: Record<string, WishlistEntry[]>;
   /** Returns (RMA) requests across all orders, in creation order. */
   returns: ReturnRequest[];
+  /** Loyalty points accounts keyed by user id. */
+  loyalty: Record<string, LoyaltyAccount>;
 }

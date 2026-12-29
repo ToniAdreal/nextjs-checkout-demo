@@ -91,9 +91,11 @@ export class JsonStore {
         wishlists: parsed.wishlists ?? {},
         // Stores written before returns existed start with none.
         returns: parsed.returns ?? [],
+        // Stores written before loyalty existed start with none.
+        loyalty: parsed.loyalty ?? {},
       };
     }
-    return { users: [], sessions: [], orders: [], giftCards: [], inventory: seedInventory(), wishlists: {}, returns: [] };
+    return { users: [], sessions: [], orders: [], giftCards: [], inventory: seedInventory(), wishlists: {}, returns: [], loyalty: {} };
   }
 
   /** Read-only view; mutate via `update` so changes persist. */
