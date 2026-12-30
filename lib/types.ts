@@ -334,6 +334,81 @@ export interface LoyaltyAccount {
   ledger: LoyaltyLedgerEntry[];
 }
 
+export type SubscriptionPlanId = "basic" | "pro" | "team";
+
+export type SubscriptionStatus = "trialing" | "active" | "past_due" | "canceled";
+
+/**
+ * One entry in a subscription's billing ledger. `amountCents` is what the
+ * mock PSP was asked to collect for this entry (0 for trials, scheduled
+ * downgrades, and cancellations); successful CHARGE / PRORATION entries
+ * sum to everything the subscriber has paid.
+ */
+export interface BillingLedgerEntry {
+  id: string;
+  kind:
+    | "TRIAL_START"
+    | "CHARGE"
+    | "CHARGE_FAILED"
+    | "PRORATION"
+    | "PLAN_CHANGE"
+    | "PLAN_CHANGE_SCHEDULED"
+    | "CANCEL"
+    | "DUNNING_EXHAUSTED";
+  amountCents: number;
+  planId: SubscriptionPlanId;
+  /** Billing period this entry pays for, when it pays for one. */
+  periodStart: string | null;
+  periodEnd: string | null;
+  createdAt: string;
+}
+
+/** Dunning state while a renewal charge is failing; null when paid up. */
+export interface DunningState {
+  /** Amount of the failed renewal charge, integer cents. */
+  failedAmountCents: number;
+  /** Charge attempts so far for this renewal, including the first failure. */
+  attempts: number;
+  /** When the next retry may run; retries land at due+1d, due+3d, due+7d. */
+  nextRetryAt: string;
+  /** Entitlement is retained through the grace period; at this instant it ends. */
+  graceEndsAt: string;
+}
+
+/**
+ * One recurring subscription: trialing -> active -> (past_due -> active |
+ * canceled), with cancellation either immediate (status flips now,
+ * entitlement runs to `entitlementEndsAt`, the paid-through date) or at
+ * period end (`cancelAtPeriodEnd`, status flips when the period closes).
+ * `anchorDay` is the billing day-of-month, clamped to month end for short
+ * months and restored afterwards (Jan 31 -> Feb 28 -> Mar 31).
+ */
+export interface Subscription {
+  id: string;
+  userId: string;
+  planId: SubscriptionPlanId;
+  /** Downgrade target taking effect at the next cycle, or null. */
+  pendingPlanId: SubscriptionPlanId | null;
+  status: SubscriptionStatus;
+  anchorDay: number;
+  currentPeriodStart: string;
+  currentPeriodEnd: string;
+  trialEndsAt: string | null;
+  /** End of the last period actually paid for (trial end while trialing). */
+  paidThrough: string | null;
+  cancelAtPeriodEnd: boolean;
+  canceledAt: string | null;
+  /** When entitlement actually stops; set on cancellation / dunning exhaustion. */
+  entitlementEndsAt: string | null;
+  dunning: DunningState | null;
+  /** Client-supplied key: replaying it returns this subscription, never a duplicate. */
+  idempotencyKey: string;
+  requestFingerprint: string;
+  ledger: BillingLedgerEntry[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface StoreData {
   users: User[];
   sessions: Session[];
@@ -347,4 +422,6 @@ export interface StoreData {
   returns: ReturnRequest[];
   /** Loyalty points accounts keyed by user id. */
   loyalty: Record<string, LoyaltyAccount>;
+  /** Recurring subscriptions across all users, in creation order. */
+  subscriptions: Subscription[];
 }
