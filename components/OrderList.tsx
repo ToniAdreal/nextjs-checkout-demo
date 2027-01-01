@@ -162,6 +162,11 @@ export default function OrderList({
                     : ""}
                 </p>
               ) : null}
+              {order.fraud?.review?.status === "PENDING" ? (
+                <p>Fraud review: held for manual review before payment capture.</p>
+              ) : order.fraud?.review?.status === "REJECTED" ? (
+                <p>Fraud review: rejected — order canceled.</p>
+              ) : null}
               {order.captureRef ? <p>Capture: {order.captureRef}</p> : null}
               {(() => {
                 const progress = fulfillmentProgress(order);

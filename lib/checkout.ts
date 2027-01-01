@@ -1,10 +1,18 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { initialFulfillment, refundRequiresReturn } from "./fulfillment";
+import {
+  attemptSignalHashes,
+  evaluateVelocity,
+  recordAttempt,
+  validateFraudSignals,
+  type FraudSignals,
+  type VelocityRule,
+} from "./fraudVelocity";
 import { creditGiftCard, debitGiftCard, spendableGiftCard, type GiftCardError } from "./giftCards";
 import { DEFAULT_PRICING, priceOrder, unpricedBreakdown, type PricingConfig } from "./pricing";
 import { PRODUCTS, findProduct } from "./products";
 import type { JsonStore } from "./store";
-import type { CartItem, Order, OrderLine, OrderPricing, RefundEntry, RefundLine, RefundReason, StoreData } from "./types";
+import type { CartItem, FraudHit, Order, OrderFraud, OrderLine, OrderPricing, RefundEntry, RefundLine, RefundReason, StoreData } from "./types";
 
 /**
  * Order lifecycle:
@@ -30,11 +38,12 @@ import type { CartItem, Order, OrderLine, OrderPricing, RefundEntry, RefundLine,
  * the store is single-process (see lib/store.ts).
  */
 export const TRANSITIONS: Record<Order["status"], Order["status"][]> = {
-  PENDING: ["PAID", "EXPIRED"],
+  PENDING: ["PAID", "EXPIRED", "CANCELED"],
   PAID: ["PARTIALLY_REFUNDED", "REFUNDED"],
   PARTIALLY_REFUNDED: ["PARTIALLY_REFUNDED", "REFUNDED"],
   REFUNDED: [],
   EXPIRED: [],
+  CANCELED: [],
 };
 
 /** Default inventory hold lifetime: 10 minutes. */
@@ -136,6 +145,8 @@ export type CheckoutResult =
   | { ok: false; error: "UNKNOWN_PROMO" | "PROMO_EXPIRED" | "PROMO_ALREADY_USED" | "UNKNOWN_REGION" }
   | { ok: false; error: "PROMO_MIN_SUBTOTAL"; minSubtotalCents: number; subtotalCents: number }
   | { ok: false; error: "INSUFFICIENT_STOCK"; shortages: StockShortage[] }
+  | { ok: false; error: "FRAUD_BLOCKED"; hits: FraudHit[] }
+  | { ok: false; error: "FRAUD_SIGNAL_MALFORMED" }
   | { ok: false; error: GiftCardError };
 
 export interface CheckoutOptions {
@@ -166,6 +177,18 @@ export interface CheckoutOptions {
    * GIFT_CARD_VERSION_CONFLICT instead of double-spending.
    */
   giftCardExpectedVersion?: number;
+  /**
+   * Fraud-velocity signals (card fingerprint, shipping-address key,
+   * device id). When supplied, the attempt is counted across account /
+   * card / address / device — plus gift-card and promo dimensions when
+   * those are used — and scored allow / review / block: block refuses
+   * checkout, review creates the order held for manual release (capture
+   * refused while held). Malformed signals fail closed. Omit to skip
+   * screening (legacy callers).
+   */
+  fraudSignals?: FraudSignals;
+  /** Velocity policy override; defaults to DEFAULT_VELOCITY_POLICY. */
+  fraudPolicy?: readonly VelocityRule[];
 }
 
 /**
@@ -205,6 +228,38 @@ export function createCheckout(
     sweepExpired(data, now);
     const existing = data.orders.find((o) => o.userId === userId && o.idempotencyKey === idempotencyKey);
     if (existing) return { ok: true, order: existing, created: false } as const;
+
+    // Fraud-velocity screening runs before stock/pricing so a blocked
+    // attempt creates nothing and debits nothing; the attempt itself is
+    // still recorded, so repeated blocks keep counting. An idempotent
+    // replay above never re-counts.
+    let fraud: OrderFraud | null = null;
+    let fraudAttemptId: string | null = null;
+    if (options.fraudSignals !== undefined) {
+      if (!validateFraudSignals(options.fraudSignals)) {
+        recordAttempt(data, userId, {}, { decision: "block", hits: [] }, true, now);
+        return { ok: false, error: "FRAUD_SIGNAL_MALFORMED" } as const;
+      }
+      const hashes = attemptSignalHashes(userId, options.fraudSignals, {
+        giftCardCode: options.giftCardCode,
+        promoCode: options.promoCode,
+      });
+      const verdict = evaluateVelocity(data.fraudAttempts, hashes, now, options.fraudPolicy);
+      const attempt = recordAttempt(data, userId, hashes, verdict, false, now);
+      if (verdict.decision === "block") {
+        return { ok: false, error: "FRAUD_BLOCKED", hits: verdict.hits } as const;
+      }
+      fraudAttemptId = attempt.id;
+      fraud = {
+        attemptId: attempt.id,
+        decision: verdict.decision,
+        hits: verdict.hits,
+        review:
+          verdict.decision === "review"
+            ? { status: "PENDING", decidedBy: null, decidedAt: null, note: null }
+            : null,
+      };
+    }
 
     const shortages: StockShortage[] = [];
     for (const [productId, quantity] of merged) {
@@ -271,10 +326,15 @@ export function createCheckout(
       giftCardId,
       giftCardLast4,
       fulfillment: initialFulfillment(),
+      fraud,
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
     };
     if (pendingGiftDebit) debitGiftCard(pendingGiftDebit.card, pendingGiftDebit.amountCents, order.id, now);
+    if (fraudAttemptId) {
+      const attempt = data.fraudAttempts.find((a) => a.id === fraudAttemptId);
+      if (attempt) attempt.orderId = order.id;
+    }
     data.orders.push(order);
     return { ok: true, order, created: true } as const;
   });
@@ -300,7 +360,7 @@ export function verifyCallbackSignature(rawBody: string, signature: string | nul
 
 export type CallbackResult =
   | { ok: true; order: Order; applied: boolean }
-  | { ok: false; error: "BAD_SIGNATURE" | "UNKNOWN_ORDER" | "INVALID_TRANSITION" | "MALFORMED" };
+  | { ok: false; error: "BAD_SIGNATURE" | "UNKNOWN_ORDER" | "INVALID_TRANSITION" | "MALFORMED" | "FRAUD_REVIEW_PENDING" };
 
 /**
  * Apply a signed PSP capture callback: PENDING → PAID, converting the
@@ -336,6 +396,9 @@ export function applyPspCallback(
     }
     sweepExpired(data, now);
     if (!TRANSITIONS[order.status].includes("PAID")) return { ok: false, error: "INVALID_TRANSITION" } as const;
+    // A fraud-review hold refuses capture until an operator releases it;
+    // the reservation TTL still applies, so a hold nobody decides expires.
+    if (order.fraud?.review?.status === "PENDING") return { ok: false, error: "FRAUD_REVIEW_PENDING" } as const;
     order.status = "PAID";
     order.captureRef = payload.captureRef;
     order.updatedAt = now.toISOString();

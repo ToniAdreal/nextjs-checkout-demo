@@ -36,6 +36,8 @@ export class JsonStore {
         orders: (parsed.orders ?? []).map((o) => ({
           ...o,
           giftCardId: o.giftCardId ?? null,
+          // Orders written before fraud-velocity checks existed were never screened.
+          fraud: o.fraud ?? null,
           giftCardLast4: o.giftCardLast4 ?? null,
           // Orders written before fulfillment existed start UNFULFILLED.
           fulfillment: o.fulfillment ?? {
@@ -95,9 +97,11 @@ export class JsonStore {
         loyalty: parsed.loyalty ?? {},
         // Stores written before subscriptions existed start with none.
         subscriptions: parsed.subscriptions ?? [],
+        // Stores written before fraud-velocity checks existed start with no attempts.
+        fraudAttempts: parsed.fraudAttempts ?? [],
       };
     }
-    return { users: [], sessions: [], orders: [], giftCards: [], inventory: seedInventory(), wishlists: {}, returns: [], loyalty: {}, subscriptions: [] };
+    return { users: [], sessions: [], orders: [], giftCards: [], inventory: seedInventory(), wishlists: {}, returns: [], loyalty: {}, subscriptions: [], fraudAttempts: [] };
   }
 
   /** Read-only view; mutate via `update` so changes persist. */

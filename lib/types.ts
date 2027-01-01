@@ -45,7 +45,61 @@ export interface CartItem {
   quantity: number;
 }
 
-export type OrderStatus = "PENDING" | "PAID" | "PARTIALLY_REFUNDED" | "REFUNDED" | "EXPIRED";
+export type OrderStatus = "PENDING" | "PAID" | "PARTIALLY_REFUNDED" | "REFUNDED" | "EXPIRED" | "CANCELED";
+
+/** Velocity dimensions a checkout attempt is counted on. */
+export type FraudSignalKind = "account" | "cardFingerprint" | "shippingAddress" | "device" | "giftCard" | "promoCode";
+
+export type FraudDecision = "allow" | "review" | "block";
+
+/** One velocity rule that fired: the signal, its window, and the count that crossed. */
+export interface FraudHit {
+  signal: FraudSignalKind;
+  windowMs: number;
+  /** Attempts on this signal inside the window, including the current one. */
+  count: number;
+  level: "review" | "block";
+  /** Threshold the count reached (review or block threshold of the rule). */
+  threshold: number;
+}
+
+/**
+ * One recorded checkout attempt for velocity counting. Signal values are
+ * stored only as SHA-256 hashes (`signalHashes`), never raw: a card
+ * fingerprint or address key is enough to count repeats without keeping
+ * the identifier itself. Blocked and malformed attempts are recorded too,
+ * so hammering past a block keeps counting.
+ */
+export interface FraudAttempt {
+  id: string;
+  userId: string;
+  signalHashes: Partial<Record<FraudSignalKind, string>>;
+  decision: FraudDecision;
+  hits: FraudHit[];
+  /** Order the attempt created, or null when blocked/malformed/refused later. */
+  orderId: string | null;
+  /** True when the supplied signals were malformed and the attempt failed closed. */
+  malformed: boolean;
+  createdAt: string;
+}
+
+/**
+ * Fraud-velocity verdict frozen on an order at checkout: the decision, the
+ * named hits behind it, and the manual-review disposition when the order
+ * was held. A PENDING review blocks capture; RELEASE lets it proceed,
+ * REJECT cancels the order and releases its holds.
+ */
+export interface OrderFraud {
+  attemptId: string;
+  decision: FraudDecision;
+  hits: FraudHit[];
+  review: {
+    status: "PENDING" | "RELEASED" | "REJECTED";
+    decidedBy: string | null;
+    decidedAt: string | null;
+    note: string | null;
+  } | null;
+}
 
 /** Why a refund was issued; recorded on every ledger entry. */
 export type RefundReason = "RETURN" | "DAMAGED" | "DUPLICATE_CHARGE" | "PRICE_ADJUSTMENT" | "OTHER";
@@ -191,6 +245,8 @@ export interface Order {
   giftCardLast4: string | null;
   /** Fulfillment lifecycle (separate axis from the payment status). */
   fulfillment: Fulfillment;
+  /** Fraud-velocity verdict when checkout supplied signals, else null. */
+  fraud: OrderFraud | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -424,4 +480,6 @@ export interface StoreData {
   loyalty: Record<string, LoyaltyAccount>;
   /** Recurring subscriptions across all users, in creation order. */
   subscriptions: Subscription[];
+  /** Checkout attempts recorded for fraud-velocity counting, in order. */
+  fraudAttempts: FraudAttempt[];
 }
