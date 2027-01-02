@@ -9,10 +9,17 @@ import {
   type VelocityRule,
 } from "./fraudVelocity";
 import { creditGiftCard, debitGiftCard, spendableGiftCard, type GiftCardError } from "./giftCards";
+import {
+  applyReprice,
+  catalogPrices,
+  createPriceLock,
+  DEFAULT_PRICE_LOCK_TTL_MS,
+  evaluatePriceLock,
+} from "./priceLock";
 import { DEFAULT_PRICING, priceOrder, unpricedBreakdown, type PricingConfig } from "./pricing";
 import { PRODUCTS, findProduct } from "./products";
 import type { JsonStore } from "./store";
-import type { CartItem, FraudHit, Order, OrderFraud, OrderLine, OrderPricing, RefundEntry, RefundLine, RefundReason, StoreData } from "./types";
+import type { CartItem, FraudHit, Order, OrderFraud, OrderLine, OrderPricing, PendingReprice, RefundEntry, RefundLine, RefundReason, StoreData } from "./types";
 
 /**
  * Order lifecycle:
@@ -189,6 +196,13 @@ export interface CheckoutOptions {
   fraudSignals?: FraudSignals;
   /** Velocity policy override; defaults to DEFAULT_VELOCITY_POLICY. */
   fraudPolicy?: readonly VelocityRule[];
+  /**
+   * Price-lock lifetime in ms (default 5 minutes, inside the default
+   * reservation). Must be positive and finite. Inside the window a
+   * catalog increase is honored at the locked total; after it, an
+   * increase needs explicit customer confirmation before capture.
+   */
+  priceLockTtlMs?: number;
 }
 
 /**
@@ -211,6 +225,10 @@ export function createCheckout(
   const ttlMs = options.reservationTtlMs ?? DEFAULT_RESERVATION_TTL_MS;
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
     throw new RangeError(`reservationTtlMs must be a positive finite number, got ${ttlMs}`);
+  }
+  const priceLockTtlMs = options.priceLockTtlMs ?? DEFAULT_PRICE_LOCK_TTL_MS;
+  if (!Number.isFinite(priceLockTtlMs) || priceLockTtlMs <= 0) {
+    throw new RangeError(`priceLockTtlMs must be a positive finite number, got ${priceLockTtlMs}`);
   }
   if (!idempotencyKey) return { ok: false, error: "MISSING_IDEMPOTENCY_KEY" };
   if (!items.length) return { ok: false, error: "EMPTY_CART" };
@@ -327,6 +345,7 @@ export function createCheckout(
       giftCardLast4,
       fulfillment: initialFulfillment(),
       fraud,
+      priceLock: createPriceLock(lines, pricing.totalCents, priceLockTtlMs, now),
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
     };
@@ -360,7 +379,8 @@ export function verifyCallbackSignature(rawBody: string, signature: string | nul
 
 export type CallbackResult =
   | { ok: true; order: Order; applied: boolean }
-  | { ok: false; error: "BAD_SIGNATURE" | "UNKNOWN_ORDER" | "INVALID_TRANSITION" | "MALFORMED" | "FRAUD_REVIEW_PENDING" };
+  | { ok: false; error: "BAD_SIGNATURE" | "UNKNOWN_ORDER" | "INVALID_TRANSITION" | "MALFORMED" | "FRAUD_REVIEW_PENDING" | "PRICE_FEED_MALFORMED" }
+  | { ok: false; error: "REPRICE_CONFIRMATION_REQUIRED"; pendingReprice: PendingReprice };
 
 /**
  * Apply a signed PSP capture callback: PENDING → PAID, converting the
@@ -375,6 +395,7 @@ export function applyPspCallback(
   signature: string | null,
   secret: string,
   now = new Date(),
+  options: { currentPrices?: Record<string, number> } = {},
 ): CallbackResult {
   if (!verifyCallbackSignature(rawBody, signature, secret)) return { ok: false, error: "BAD_SIGNATURE" };
   let payload: PspCallback;
@@ -398,7 +419,33 @@ export function applyPspCallback(
     if (!TRANSITIONS[order.status].includes("PAID")) return { ok: false, error: "INVALID_TRANSITION" } as const;
     // A fraud-review hold refuses capture until an operator releases it;
     // the reservation TTL still applies, so a hold nobody decides expires.
+    // The fraud gate runs before price-lock evaluation: a held order is
+    // not repriced, parked, or charged until an operator releases it.
     if (order.fraud?.review?.status === "PENDING") return { ok: false, error: "FRAUD_REVIEW_PENDING" } as const;
+    // Price lock: inside the window an increase is honored at the locked
+    // total, a decrease is applied before capture, and an increase after
+    // expiry refuses capture until the customer confirms the new prices.
+    const verdict = evaluatePriceLock(order, options.currentPrices ?? catalogPrices(), now);
+    if (verdict.kind === "malformed") return { ok: false, error: "PRICE_FEED_MALFORMED" } as const;
+    if (verdict.kind === "confirmation_required") {
+      if (order.priceLock) {
+        order.priceLock.status = "AWAITING_CONFIRMATION";
+        order.priceLock.pendingReprice = verdict.pending;
+      }
+      order.updatedAt = now.toISOString();
+      return { ok: false, error: "REPRICE_CONFIRMATION_REQUIRED", pendingReprice: verdict.pending } as const;
+    }
+    if (order.priceLock) {
+      if (verdict.kind === "price_drop") {
+        order.priceLock.priceDropCents += -verdict.pending.deltaCents;
+        applyReprice(data, order, verdict.pending, now);
+        order.priceLock.status = "PRICE_DROP_APPLIED";
+      } else if (verdict.kind === "honored") {
+        order.priceLock.absorbedIncreaseCents += verdict.absorbedIncreaseCents;
+        order.priceLock.status = "HONORED";
+        order.priceLock.pendingReprice = null;
+      }
+    }
     order.status = "PAID";
     order.captureRef = payload.captureRef;
     order.updatedAt = now.toISOString();

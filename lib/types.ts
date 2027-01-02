@@ -101,6 +101,63 @@ export interface OrderFraud {
   } | null;
 }
 
+export type PriceLockStatus =
+  | "ACTIVE"
+  | "AWAITING_CONFIRMATION"
+  | "CONFIRMED"
+  | "HONORED"
+  | "PRICE_DROP_APPLIED"
+  | "DECLINED";
+
+/** One line of a pending reprice: what was locked vs what the catalog now says. */
+export interface PendingRepriceLine {
+  productId: string;
+  quantity: number;
+  lockedUnitPriceCents: number;
+  currentUnitPriceCents: number;
+}
+
+/**
+ * A price increase discovered after the lock expired, held for explicit
+ * customer confirmation. Capture is refused while this is pending; the
+ * snapshot is refreshed if prices move again before the customer decides,
+ * and accepting a larger increase than the one shown requires a fresh
+ * confirmation of the new amount.
+ */
+export interface PendingReprice {
+  lines: PendingRepriceLine[];
+  lockedSubtotalCents: number;
+  currentSubtotalCents: number;
+  /** currentSubtotalCents - lockedSubtotalCents; positive while pending. */
+  deltaCents: number;
+  evaluatedAt: string;
+}
+
+/**
+ * Checkout price lock: the merchandise prices shown at checkout start are
+ * frozen until `expiresAt` (at or after that instant the lock has lapsed).
+ * Inside the window a catalog increase is absorbed by the merchant
+ * (`absorbedIncreaseCents`) and capture proceeds at the locked total;
+ * a decrease always benefits the customer (`priceDropCents`, applied to
+ * the order total before capture). After expiry an increase never charges
+ * silently: it parks in `pendingReprice` until the customer confirms
+ * (fresh lock at the new prices) or declines (order canceled, holds and
+ * gift-card share released).
+ */
+export interface OrderPriceLock {
+  status: PriceLockStatus;
+  lockedAt: string;
+  expiresAt: string;
+  /** Lock lifetime, reused to renew the lock when a reprice is confirmed. */
+  ttlMs: number;
+  lockedSubtotalCents: number;
+  lockedTotalCents: number;
+  pendingReprice: PendingReprice | null;
+  absorbedIncreaseCents: number;
+  priceDropCents: number;
+  decidedAt: string | null;
+}
+
 /** Why a refund was issued; recorded on every ledger entry. */
 export type RefundReason = "RETURN" | "DAMAGED" | "DUPLICATE_CHARGE" | "PRICE_ADJUSTMENT" | "OTHER";
 
@@ -247,6 +304,8 @@ export interface Order {
   fulfillment: Fulfillment;
   /** Fraud-velocity verdict when checkout supplied signals, else null. */
   fraud: OrderFraud | null;
+  /** Checkout price lock; null only for orders predating price locking. */
+  priceLock: OrderPriceLock | null;
   createdAt: string;
   updatedAt: string;
 }

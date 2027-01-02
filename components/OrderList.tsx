@@ -47,6 +47,21 @@ export default function OrderList({
     setOrders((list) => list.map((o) => (o.id === orderId ? (data.order as Order) : o)));
   }
 
+  async function decideReprice(orderId: string, decision: "accept" | "decline") {
+    setError("");
+    const res = await fetch(`/api/orders/${orderId}/reprice`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ decision }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      setError(data?.error ?? `Reprice decision failed (${res.status})`);
+      return;
+    }
+    setOrders((list) => list.map((o) => (o.id === orderId ? (data.order as Order) : o)));
+  }
+
   async function requestReturn(order: Order, productId: string) {
     setError("");
     const res = await fetch(`/api/orders/${order.id}/returns`, {
@@ -166,6 +181,32 @@ export default function OrderList({
                 <p>Fraud review: held for manual review before payment capture.</p>
               ) : order.fraud?.review?.status === "REJECTED" ? (
                 <p>Fraud review: rejected — order canceled.</p>
+              ) : null}
+              {order.priceLock ? (
+                order.priceLock.status === "AWAITING_CONFIRMATION" && order.priceLock.pendingReprice ? (
+                  <p>
+                    Price changed after your price lock expired:{" "}
+                    {formatCents(order.priceLock.pendingReprice.lockedSubtotalCents)} →{" "}
+                    {formatCents(order.priceLock.pendingReprice.currentSubtotalCents)} (+
+                    {formatCents(order.priceLock.pendingReprice.deltaCents)}). Confirm the new price to
+                    continue, or decline to cancel.{" "}
+                    <button type="button" onClick={() => decideReprice(order.id, "accept")}>
+                      Confirm new price
+                    </button>{" "}
+                    <button type="button" onClick={() => decideReprice(order.id, "decline")}>
+                      Decline and cancel
+                    </button>
+                  </p>
+                ) : order.priceLock.status === "ACTIVE" || order.priceLock.status === "CONFIRMED" ? (
+                  <p>
+                    Price locked at {formatCents(order.priceLock.lockedTotalCents)} until{" "}
+                    {new Date(order.priceLock.expiresAt).toLocaleTimeString()}.
+                  </p>
+                ) : order.priceLock.status === "PRICE_DROP_APPLIED" ? (
+                  <p>Price drop applied: you saved {formatCents(order.priceLock.priceDropCents)}.</p>
+                ) : order.priceLock.status === "DECLINED" ? (
+                  <p>Reprice declined — order canceled.</p>
+                ) : null
               ) : null}
               {order.captureRef ? <p>Capture: {order.captureRef}</p> : null}
               {(() => {

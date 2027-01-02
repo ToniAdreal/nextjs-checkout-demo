@@ -38,6 +38,9 @@ export class JsonStore {
           giftCardId: o.giftCardId ?? null,
           // Orders written before fraud-velocity checks existed were never screened.
           fraud: o.fraud ?? null,
+          // Orders written before price locking existed capture at their
+          // recorded total with no lock evaluation.
+          priceLock: o.priceLock ?? null,
           giftCardLast4: o.giftCardLast4 ?? null,
           // Orders written before fulfillment existed start UNFULFILLED.
           fulfillment: o.fulfillment ?? {
